@@ -2,7 +2,7 @@
 //! Uses the pure Rust `liblbfgs-compliant-rs` crate.
 
 use crate::crf1d::encode::Crf1dEncoder;
-use crate::train::LogFn;
+use crate::train::{HoldoutFn, LogFn};
 
 use liblbfgs_compliant_rs::{self as lbfgs, LbfgsParam, LineSearch, OrthantWise};
 
@@ -20,10 +20,14 @@ pub fn train_lbfgs(
     linesearch: &str,
     max_linesearch: i32,
     log: &mut LogFn,
+    mut holdout: Option<&mut HoldoutFn<'_>>,
 ) -> Vec<f64> {
     let k = encoder.num_features;
     let mut w = vec![0.0f64; k];
-    let encoded_instances = encoder.encode_instances(instances);
+    let encoded_instances = encoder.encode_batch(instances);
+    // liblbfgs invokes evaluate/progress synchronously; the raw pointer avoids
+    // RefCell checks in the line-search hot path while keeping callback access.
+    let encoder_ptr: *mut Crf1dEncoder = encoder;
     let ls = match linesearch {
         "Backtracking" => LineSearch::BacktrackingWolfe,
         "StrongBacktracking" => LineSearch::BacktrackingStrongWolfe,
@@ -58,7 +62,9 @@ pub fn train_lbfgs(
 
     // Evaluate callback: objective + gradients
     let mut evaluate = |w: &[f64], g: &mut [f64], _step: f64| -> f64 {
-        let f = encoder.objective_and_gradients_batch_encoded(&encoded_instances, w, g);
+        let f = unsafe {
+            (&mut *encoder_ptr).objective_and_gradients_batch_encoded_flat(&encoded_instances, w, g)
+        };
 
         add_l2_regularization(f, g, w, c2)
     };
@@ -66,10 +72,17 @@ pub fn train_lbfgs(
     // Progress callback
     let mut progress = |prgr: &lbfgs::ProgressReport| -> bool {
         let active_features = prgr.x.iter().filter(|&&x| x != 0.0).count();
-        (log)(&format!(
-            "***** Iteration #{} *****\nLoss: {:.6}\nFeature norm: {:.6}\nError norm: {:.6}\nActive features: {}\nLine search trials: {}\nLine search step: {:.6}\nSeconds required for this iteration: 0.000\n\n",
+        let message = format!(
+            "***** Iteration #{} *****\nLoss: {:.6}\nFeature norm: {:.6}\nError norm: {:.6}\nActive features: {}\nLine search trials: {}\nLine search step: {:.6}\nSeconds required for this iteration: 0.000\n",
             prgr.k, prgr.fx, prgr.xnorm, prgr.gnorm, active_features, prgr.ls, prgr.step
-        ));
+        );
+        (log)(&message);
+        if let Some(eval) = holdout.as_deref_mut() {
+            unsafe {
+                eval(&mut *encoder_ptr, prgr.x, log);
+            }
+        }
+        (log)("\n");
         true // continue (true = keep going)
     };
 

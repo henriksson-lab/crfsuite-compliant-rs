@@ -56,6 +56,7 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
         contents: Vec::new(),
     };
     let mut ref_labels: Vec<i32> = Vec::new();
+    let mut output_labels: Vec<i32> = Vec::new();
     let mut current_label: i32 = -1;
     let mut is_first_field = true;
 
@@ -85,7 +86,9 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
             }
             TokenType::Eoi => {
                 ref_labels.push(current_label);
-                inst.items.push(current_item.clone());
+                inst.items.push(Item {
+                    contents: std::mem::take(&mut current_item.contents),
+                });
                 inst.labels.push(current_label);
             }
             TokenType::None | TokenType::Eof => {
@@ -94,7 +97,7 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
                     num_instances += 1;
 
                     tagger.set(&inst);
-                    let (output_labels, score) = tagger.viterbi();
+                    let score = tagger.viterbi_into(&mut output_labels);
 
                     if !args.quiet {
                         if args.probability {
@@ -132,9 +135,14 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
 
                     if args.test && ref_labels.len() == n {
                         let mut all_correct = true;
+                        let mut invalid_label = false;
                         for t in 0..n {
                             let pred = output_labels[t];
                             let gold = ref_labels[t];
+                            if pred >= num_labels || gold >= num_labels {
+                                invalid_label = true;
+                                break;
+                            }
                             if pred >= 0 && (pred as usize) < eval_model.len() {
                                 eval_model[pred as usize] += 1;
                             }
@@ -151,9 +159,11 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
                                 all_correct = false;
                             }
                         }
-                        inst_total += 1;
-                        if all_correct {
-                            inst_correct_count += 1;
+                        if !invalid_label {
+                            inst_total += 1;
+                            if all_correct {
+                                inst_correct_count += 1;
+                            }
                         }
                     }
 

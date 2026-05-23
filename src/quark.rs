@@ -3,11 +3,12 @@
 //! IDs are assigned sequentially starting from 0 in insertion order.
 
 use std::collections::HashMap;
+use std::rc::Rc;
 
 #[derive(Default)]
 pub struct Quark {
-    string_to_id: HashMap<String, i32>,
-    id_to_string: Vec<String>,
+    string_to_id: HashMap<Rc<str>, i32>,
+    id_to_string: Vec<Rc<str>>,
 }
 
 impl Quark {
@@ -24,8 +25,9 @@ impl Quark {
             return id;
         }
         let id = self.id_to_string.len() as i32;
-        self.string_to_id.insert(s.to_string(), id);
-        self.id_to_string.push(s.to_string());
+        let s: Rc<str> = Rc::from(s);
+        self.string_to_id.insert(Rc::clone(&s), id);
+        self.id_to_string.push(s);
         id
     }
 
@@ -39,12 +41,25 @@ impl Quark {
         if id < 0 {
             return None;
         }
-        self.id_to_string.get(id as usize).map(|s| s.as_str())
+        self.id_to_string.get(id as usize).map(|s| s.as_ref())
     }
 
     /// Number of strings.
     pub fn num(&self) -> usize {
         self.id_to_string.len()
+    }
+
+    /// Consume the quark and return strings in ID order without keeping the map alive.
+    pub fn into_strings(self) -> Vec<String> {
+        let Quark {
+            string_to_id,
+            id_to_string,
+        } = self;
+        drop(string_to_id);
+        id_to_string
+            .into_iter()
+            .map(|s| s.as_ref().to_owned())
+            .collect()
     }
 }
 

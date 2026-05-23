@@ -98,6 +98,13 @@ impl Crf1dContext {
         self.cap_items = t;
     }
 
+    fn require_non_empty(&self, operation: &str) {
+        assert!(
+            self.num_items > 0,
+            "{operation} requires at least one item; zero-length CRF1d sequences are undefined in the C context"
+        );
+    }
+
     pub fn reset(&mut self, flag: i32) {
         let t = self.num_items;
         let l = self.num_labels;
@@ -111,6 +118,17 @@ impl Crf1dContext {
             veczero(&mut self.mexp_state[..t * l]);
             veczero(&mut self.mexp_trans[..l * l]);
             self.log_norm = 0.0;
+        }
+    }
+
+    pub(crate) fn reset_scores(&mut self, flag: i32) {
+        let t = self.num_items;
+        let l = self.num_labels;
+        if flag & RF_STATE != 0 {
+            veczero(&mut self.state[..t * l]);
+        }
+        if flag & RF_TRANS != 0 {
+            veczero(&mut self.trans[..l * l]);
         }
     }
 
@@ -161,6 +179,7 @@ impl Crf1dContext {
     // ── Forward algorithm (alpha scores) ────────────────────────────────
 
     pub fn alpha_score(&mut self) {
+        self.require_non_empty("alpha_score");
         let t_max = self.num_items;
         let l = self.num_labels;
 
@@ -217,6 +236,7 @@ impl Crf1dContext {
     // ── Backward algorithm (beta scores) ────────────────────────────────
 
     pub fn beta_score(&mut self) {
+        self.require_non_empty("beta_score");
         let t_max = self.num_items;
         let l = self.num_labels;
 
@@ -253,6 +273,7 @@ impl Crf1dContext {
     // ── Marginal probabilities ──────────────────────────────────────────
 
     pub fn marginals(&mut self) {
+        self.require_non_empty("marginals");
         let t_max = self.num_items;
         let l = self.num_labels;
 
@@ -289,12 +310,19 @@ impl Crf1dContext {
     }
 
     pub fn marginal_point(&self, label: usize, t: usize) -> f64 {
+        self.require_non_empty("marginal_point");
         let l = self.num_labels;
         let start = t * l;
         self.alpha_score[start + label] * self.beta_score[start + label] / self.scale_factor[t]
     }
 
     pub fn marginal_path(&self, path: &[i32], begin: usize, end: usize) -> f64 {
+        self.require_non_empty("marginal_path");
+        assert!(begin < end, "marginal_path requires a non-empty path range");
+        assert!(
+            end <= self.num_items && path.len() >= end,
+            "marginal_path range must fit the current instance and path"
+        );
         let l = self.num_labels;
         let fwd_start = begin * l;
         let bwd_start = (end - 1) * l;
@@ -319,7 +347,12 @@ impl Crf1dContext {
     // ── Score a path (log domain) ───────────────────────────────────────
 
     pub fn score(&self, labels: &[i32]) -> f64 {
+        self.require_non_empty("score");
         let t_max = self.num_items;
+        assert!(
+            labels.len() >= t_max,
+            "score path must contain at least one label per item"
+        );
 
         let mut i = labels[0] as usize;
         let state0 = self.state_score(0);
@@ -344,8 +377,13 @@ impl Crf1dContext {
     // ── Viterbi decoding (log domain) ───────────────────────────────────
 
     pub fn viterbi(&mut self, labels: &mut [i32]) -> f64 {
+        self.require_non_empty("viterbi");
         let t_max = self.num_items;
         let l = self.num_labels;
+        assert!(
+            labels.len() >= t_max,
+            "viterbi output buffer must contain at least one label per item"
+        );
 
         #[cfg(feature = "tracehash")]
         let mut th = {
@@ -364,24 +402,40 @@ impl Crf1dContext {
         }
 
         // t=1..T-1
-        for t in 1..t_max {
-            let prev_start = (t - 1) * l;
-            let cur_start = t * l;
-            let back_start = t * l;
+        unsafe {
+            let alpha = self.alpha_score.as_mut_ptr();
+            let trans = self.trans.as_ptr();
+            let state = self.state.as_ptr();
+            let back = self.backward_edge.as_mut_ptr();
 
-            for j in 0..l {
-                let mut max_score = f64::MIN;
-                let mut argmax = 0i32;
+            // All pointer arithmetic below stays within buffers sized by
+            // set_num_items(): alpha/state/backward_edge have cap_items * L
+            // entries, and trans has L * L entries.
+            for t in 1..t_max {
+                let prev_start = (t - 1) * l;
+                let cur_start = t * l;
+                let back_start = t * l;
+                for j in 0..l {
+                    *alpha.add(cur_start + j) = f64::MIN;
+                    *back.add(back_start + j) = 0;
+                }
+
                 for i in 0..l {
-                    let trans_row = &self.trans[i * l..(i + 1) * l];
-                    let score = self.alpha_score[prev_start + i] + trans_row[j];
-                    if max_score < score {
-                        max_score = score;
-                        argmax = i as i32;
+                    let prev_score = *alpha.add(prev_start + i);
+                    let trans_row = trans.add(i * l);
+                    for j in 0..l {
+                        let score = prev_score + *trans_row.add(j);
+                        let cur = alpha.add(cur_start + j);
+                        if *cur < score {
+                            *cur = score;
+                            *back.add(back_start + j) = i as i32;
+                        }
                     }
                 }
-                self.backward_edge[back_start + j] = argmax;
-                self.alpha_score[cur_start + j] = max_score + self.state[cur_start + j];
+
+                for j in 0..l {
+                    *alpha.add(cur_start + j) += *state.add(cur_start + j);
+                }
             }
         }
 
@@ -561,5 +615,21 @@ mod tests {
 
         assert_eq!(score, 0.0);
         assert_eq!(labels, vec![0, 0]);
+    }
+
+    #[test]
+    #[should_panic(expected = "alpha_score requires at least one item")]
+    fn alpha_score_rejects_zero_length_context() {
+        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, 2, 0);
+        ctx.exp_state();
+        ctx.alpha_score();
+    }
+
+    #[test]
+    #[should_panic(expected = "viterbi requires at least one item")]
+    fn viterbi_rejects_zero_length_context() {
+        let mut ctx = Crf1dContext::new(CTXF_VITERBI, 2, 0);
+        let mut labels = Vec::new();
+        ctx.viterbi(&mut labels);
     }
 }

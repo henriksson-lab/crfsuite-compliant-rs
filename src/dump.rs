@@ -4,14 +4,12 @@ use crate::model::ModelReader;
 
 /// Dump a model in human-readable format, matching the C `crf1dm_dump` output exactly.
 pub fn dump_model(model: &ModelReader, out: &mut impl Write) -> std::io::Result<()> {
-    // File header — note: num_features from file header is 0 (C reads it directly from the struct)
-    let num_features_header = 0u32; // C stores 0 in the header
     writeln!(out, "FILEHEADER = {{")?;
     writeln!(out, "  magic: lCRF")?;
     writeln!(out, "  size: {}", model.header_size())?;
     writeln!(out, "  type: FOMC")?;
     writeln!(out, "  version: {}", model.header_version())?;
-    writeln!(out, "  num_features: {}", num_features_header)?;
+    writeln!(out, "  num_features: {}", model.header_num_features())?;
     writeln!(out, "  num_labels: {}", model.num_labels())?;
     writeln!(out, "  num_attrs: {}", model.num_attrs())?;
     writeln!(out, "  off_features: 0x{:X}", model.off_features())?;
@@ -44,8 +42,8 @@ pub fn dump_model(model: &ModelReader, out: &mut impl Write) -> std::io::Result<
     writeln!(out, "TRANSITIONS = {{")?;
     for i in 0..model.num_labels() {
         let refs = model.get_labelref(i as i32);
-        for &fid in refs {
-            if let Some(f) = model.get_feature(fid as u32) {
+        for fid in refs {
+            if let Some(f) = model.get_feature(fid) {
                 let from = model.to_label(f.src as i32).unwrap_or("?");
                 let to = model.to_label(f.dst as i32).unwrap_or("?");
                 writeln!(out, "  ({}) {} --> {}: {:.6}", f.ftype, from, to, f.weight)?;
@@ -59,8 +57,8 @@ pub fn dump_model(model: &ModelReader, out: &mut impl Write) -> std::io::Result<
     writeln!(out, "STATE_FEATURES = {{")?;
     for i in 0..model.num_attrs() {
         let refs = model.get_attrref(i as i32);
-        for &fid in refs {
-            if let Some(f) = model.get_feature(fid as u32) {
+        for fid in refs {
+            if let Some(f) = model.get_feature(fid) {
                 let attr = model.to_attr(f.src as i32).unwrap_or("?");
                 let to = model.to_label(f.dst as i32).unwrap_or("?");
                 writeln!(out, "  ({}) {} --> {}: {:.6}", f.ftype, attr, to, f.weight)?;
@@ -94,5 +92,17 @@ mod tests {
         assert!(text.contains("TRANSITIONS"));
         assert!(text.contains("STATE_FEATURES"));
         assert!(text.contains("B-NP"));
+    }
+
+    #[test]
+    fn dump_prints_header_num_features_field() {
+        let mut data = model_bytes();
+        data[16..20].copy_from_slice(&123u32.to_le_bytes());
+        let model = ModelReader::open(&data).unwrap();
+        let mut out = Vec::new();
+        dump_model(&model, &mut out).unwrap();
+        let text = String::from_utf8(out).unwrap();
+
+        assert!(text.contains("  num_features: 123\n"));
     }
 }

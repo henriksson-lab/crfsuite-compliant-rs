@@ -1,4 +1,7 @@
 target/
+.tmp/
+benchmarks/*/
+scripts/__pycache__/
 .codex
 .codex/
 test_data/bench_10k.txt

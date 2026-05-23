@@ -28,7 +28,8 @@ pub fn load_training_data(
     let mut label_quark = Quark::new();
     let mut attr_quark = Quark::new();
     let mut instances: Vec<Instance> = Vec::new();
-    let input_files = input_files.to_vec();
+    let mut last_instance_len = 0usize;
+    let mut last_item_len = 0usize;
 
     for (fi, filename) in input_files.iter().enumerate() {
         let group = if split > 0 { 0 } else { fi as i32 };
@@ -41,11 +42,9 @@ pub fn load_training_data(
         };
 
         let mut iwa = IwaReader::new(input);
-        let mut inst = Instance::new();
+        let mut inst = Instance::with_capacity(last_instance_len);
         inst.group = group;
-        let mut current_item = Item {
-            contents: Vec::new(),
-        };
+        let mut current_item = Item::with_capacity(last_item_len);
         let mut label_id: i32 = -1;
         let mut is_first_field = true;
 
@@ -59,7 +58,6 @@ pub fn load_training_data(
                 }
                 TokenType::Item => {
                     if is_first_field {
-                        is_first_field = false;
                         if token.attr.starts_with('@') {
                             if token.attr == "@weight" {
                                 inst.weight = atof(&token.value);
@@ -68,11 +66,12 @@ pub fn load_training_data(
                                     format!("unrecognized declaration: {}", token.attr).into()
                                 );
                             }
-                            label_id = -2;
+                            label_id = -1;
                         } else {
+                            is_first_field = false;
                             label_id = label_quark.get(&token.attr);
                         }
-                    } else if label_id != -2 {
+                    } else {
                         let aid = attr_quark.get(&token.attr);
                         let value = if token.value.is_empty() {
                             1.0
@@ -84,15 +83,22 @@ pub fn load_training_data(
                 }
                 TokenType::Eoi => {
                     if label_id >= 0 {
-                        inst.items.push(current_item.clone());
+                        last_item_len = current_item.contents.len();
+                        current_item.shrink_to_fit();
+                        inst.items.push(std::mem::replace(
+                            &mut current_item,
+                            Item::with_capacity(last_item_len),
+                        ));
                         inst.labels.push(label_id);
                     }
                 }
                 TokenType::None | TokenType::Eof => {
                     if !inst.items.is_empty() {
-                        instances.push(inst.clone());
-                        inst = Instance::new();
-                        inst.group = group;
+                        last_instance_len = inst.items.len();
+                        inst.shrink_to_fit();
+                        let mut next = Instance::with_capacity(last_instance_len);
+                        next.group = group;
+                        instances.push(std::mem::replace(&mut inst, next));
                     }
                     if token.token_type == TokenType::Eof {
                         break;
@@ -118,12 +124,9 @@ pub fn load_training_data(
 
     let num_labels = label_quark.num();
     let num_attrs = attr_quark.num();
-    let label_strings: Vec<String> = (0..num_labels)
-        .map(|i| label_quark.to_string(i as i32).unwrap().to_string())
-        .collect();
-    let attr_strings: Vec<String> = (0..num_attrs)
-        .map(|i| attr_quark.to_string(i as i32).unwrap().to_string())
-        .collect();
+    instances = instances.into_boxed_slice().into_vec();
+    let label_strings = label_quark.into_strings();
+    let attr_strings = attr_quark.into_strings();
     let groups = if split > 0 {
         split
     } else {
@@ -138,4 +141,49 @@ pub fn load_training_data(
         attr_strings,
         groups,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::load_training_data;
+    use std::fs;
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    #[test]
+    fn load_training_data_compacts_parsed_instances() {
+        let path = temp_data_path();
+        fs::write(
+            &path,
+            b"L0\ta0:1\ta1:2\ta2:3\nL1\ta0:1\n\nL0\ta2:1\ta3:1\n\n",
+        )
+        .expect("write temp training data");
+
+        let data = load_training_data(&[path.to_string_lossy().into_owned()], -1)
+            .expect("load training data");
+        let _ = fs::remove_file(&path);
+
+        assert_eq!(data.instances.len(), 2);
+        assert_eq!(data.instances.capacity(), data.instances.len());
+        for inst in &data.instances {
+            assert_eq!(inst.items.capacity(), inst.items.len());
+            assert_eq!(inst.labels.capacity(), inst.labels.len());
+            for item in &inst.items {
+                assert_eq!(item.contents.capacity(), item.contents.len());
+            }
+        }
+    }
+
+    fn temp_data_path() -> std::path::PathBuf {
+        let mut path = std::env::temp_dir();
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .expect("system time before epoch")
+            .as_nanos();
+        path.push(format!(
+            "crfsuite_learn_data_{}_{}.txt",
+            std::process::id(),
+            nanos
+        ));
+        path
+    }
 }

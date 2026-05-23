@@ -1,3 +1,5 @@
+use std::borrow::Cow;
+
 use crfsuite_compliant_rs::crf1d::encode::Crf1dEncoder;
 use crfsuite_compliant_rs::train;
 use crfsuite_compliant_rs::types::Instance;
@@ -23,18 +25,8 @@ pub fn train_once(
     config: TrainOnce<'_>,
     log: &mut train::LogFn,
 ) -> Result<(), Box<dyn std::error::Error>> {
-    let train_instances: Vec<Instance> = config
-        .instances
-        .iter()
-        .filter(|inst| inst.group != config.holdout)
-        .cloned()
-        .collect();
-    let test_instances: Vec<Instance> = config
-        .instances
-        .iter()
-        .filter(|inst| inst.group == config.holdout)
-        .cloned()
-        .collect();
+    let train_instances = training_instances(config.instances, config.holdout);
+    let test_indices = holdout_indices(config.instances, config.holdout);
 
     let algorithm = config.algorithm;
     let min_freq = get_float_param(algorithm, config.params, "feature.minfreq");
@@ -43,7 +35,7 @@ pub fn train_once(
         get_int_param(algorithm, config.params, "feature.possible_transitions") != 0;
 
     let mut encoder = Crf1dEncoder::new(
-        &train_instances,
+        train_instances.as_ref(),
         config.num_labels,
         config.num_attrs,
         min_freq,
@@ -74,9 +66,25 @@ pub fn train_once(
             (log)(&format!("L-BFGS optimization\nc1: {:.6}\nc2: {:.6}\nnum_memories: {}\nmax_iterations: {}\nepsilon: {:.6}\nstop: {}\ndelta: {:.6}\nlinesearch: {}\nlinesearch.max_iterations: {}\n\n",
                 c1, c2, num_mem, max_iter, epsilon, period, delta, ls, max_ls));
 
+            let mut holdout_eval =
+                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
+                    log_holdout_evaluation(
+                        encoder,
+                        weights,
+                        config.instances,
+                        &test_indices,
+                        config.label_strings,
+                        log,
+                    );
+                };
+            let holdout = if config.holdout >= 0 {
+                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
+            } else {
+                None
+            };
             train::lbfgs::train_lbfgs(
                 &mut encoder,
-                &train_instances,
+                train_instances.as_ref(),
                 c1,
                 c2,
                 max_iter,
@@ -87,6 +95,7 @@ pub fn train_once(
                 &ls,
                 max_ls,
                 log,
+                holdout,
             )
         }
         ALGO_L2SGD => {
@@ -102,9 +111,25 @@ pub fn train_once(
                 get_int_param(algorithm, config.params, "calibration.candidates");
             let calibration_max_trials =
                 get_int_param(algorithm, config.params, "calibration.max_trials");
+            let mut holdout_eval =
+                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
+                    log_holdout_evaluation(
+                        encoder,
+                        weights,
+                        config.instances,
+                        &test_indices,
+                        config.label_strings,
+                        log,
+                    );
+                };
+            let holdout = if config.holdout >= 0 {
+                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
+            } else {
+                None
+            };
             train::l2sgd::train_l2sgd(
                 &mut encoder,
-                &train_instances,
+                train_instances.as_ref(),
                 &train::l2sgd::L2SgdOptions {
                     c2,
                     max_iterations: max_iter,
@@ -117,6 +142,7 @@ pub fn train_once(
                     calibration_max_trials,
                 },
                 log,
+                holdout,
             )
         }
         ALGO_AVERAGED_PERCEPTRON => {
@@ -127,7 +153,8 @@ pub fn train_once(
                     log_holdout_evaluation(
                         encoder,
                         weights,
-                        &test_instances,
+                        config.instances,
+                        &test_indices,
                         config.label_strings,
                         log,
                     );
@@ -139,7 +166,7 @@ pub fn train_once(
             };
             train::averaged_perceptron::train_averaged_perceptron(
                 &mut encoder,
-                &mut train_instances.clone(),
+                train_instances.as_ref(),
                 max_iter,
                 epsilon,
                 log,
@@ -158,7 +185,8 @@ pub fn train_once(
                     log_holdout_evaluation(
                         encoder,
                         weights,
-                        &test_instances,
+                        config.instances,
+                        &test_indices,
                         config.label_strings,
                         log,
                     );
@@ -170,7 +198,7 @@ pub fn train_once(
             };
             train::passive_aggressive::train_passive_aggressive(
                 &mut encoder,
-                &mut train_instances.clone(),
+                train_instances.as_ref(),
                 pa_type,
                 c,
                 error_sensitive,
@@ -191,7 +219,8 @@ pub fn train_once(
                     log_holdout_evaluation(
                         encoder,
                         weights,
-                        &test_instances,
+                        config.instances,
+                        &test_indices,
                         config.label_strings,
                         log,
                     );
@@ -203,7 +232,7 @@ pub fn train_once(
             };
             train::arow::train_arow(
                 &mut encoder,
-                &mut train_instances.clone(),
+                train_instances.as_ref(),
                 variance,
                 gamma,
                 max_iter,
@@ -215,18 +244,66 @@ pub fn train_once(
         _ => return Err(format!("Unknown algorithm: {}", config.algorithm).into()),
     };
 
+    drop(train_instances);
+    drop(test_indices);
+
     if !config.model_path.is_empty() {
         let model_bytes = encoder.save_model(&weights, config.label_strings, config.attr_strings);
-        std::fs::write(config.model_path, &model_bytes)?;
+        drop(encoder);
+        drop(weights);
+        std::fs::write(config.model_path, model_bytes)?;
     }
 
     Ok(())
+}
+
+fn training_instances(instances: &[Instance], holdout: i32) -> Cow<'_, [Instance]> {
+    if holdout < 0 {
+        return Cow::Borrowed(instances);
+    }
+
+    let Some(start) = instances.iter().position(|inst| inst.group == holdout) else {
+        return Cow::Borrowed(instances);
+    };
+
+    let mut end = start;
+    while end < instances.len() && instances[end].group == holdout {
+        end += 1;
+    }
+
+    let holdout_is_contiguous = !instances[end..].iter().any(|inst| inst.group == holdout);
+    if holdout_is_contiguous && start == 0 {
+        Cow::Borrowed(&instances[end..])
+    } else if holdout_is_contiguous && end == instances.len() {
+        Cow::Borrowed(&instances[..start])
+    } else {
+        Cow::Owned(
+            instances
+                .iter()
+                .filter(|inst| inst.group != holdout)
+                .cloned()
+                .collect(),
+        )
+    }
+}
+
+fn holdout_indices(instances: &[Instance], holdout: i32) -> Vec<usize> {
+    if holdout < 0 {
+        return Vec::new();
+    }
+
+    instances
+        .iter()
+        .enumerate()
+        .filter_map(|(index, inst)| (inst.group == holdout).then_some(index))
+        .collect()
 }
 
 fn log_holdout_evaluation(
     encoder: &mut Crf1dEncoder,
     weights: &[f64],
     instances: &[Instance],
+    indices: &[usize],
     label_strings: &[String],
     log: &mut train::LogFn,
 ) {
@@ -238,15 +315,16 @@ fn log_holdout_evaluation(
     let mut item_correct = 0i32;
     let mut inst_total = 0i32;
     let mut inst_correct = 0i32;
-    let max_t = instances
+    let max_t = indices
         .iter()
-        .map(|inst| inst.num_items())
+        .map(|&index| instances[index].num_items())
         .max()
         .unwrap_or(0);
     let mut pred = vec![0i32; max_t];
 
     encoder.set_weights(weights, 1.0);
-    for inst in instances {
+    for &index in indices {
+        let inst = &instances[index];
         let t_max = inst.num_items();
         encoder.set_instance(inst);
         encoder.viterbi(&mut pred[..t_max]);

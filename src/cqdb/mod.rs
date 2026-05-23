@@ -20,22 +20,26 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
     ])
 }
 
-// ── CQDB Reader ─────────────────────────────────────────────────────────────
-
-struct Bucket {
-    hash: u32,
-    offset: u32,
+fn read_u32_checked(buf: &[u8], offset: usize) -> Option<u32> {
+    Some(u32::from_le_bytes(
+        buf.get(offset..offset + 4)?.try_into().ok()?,
+    ))
 }
 
+// ── CQDB Reader ─────────────────────────────────────────────────────────────
+
+#[derive(Clone, Copy, Default)]
 struct Table {
-    buckets: Vec<Bucket>,
+    offset: usize,
+    num_buckets: usize,
 }
 
 /// Read-only CQDB database backed by a byte buffer.
 pub struct CqdbReader<'a> {
     buffer: &'a [u8],
-    tables: Vec<Table>,
-    bwd: Vec<u32>, // backward links (id → record offset), empty if ONEWAY
+    tables: [Table; NUM_TABLES],
+    bwd_offset: usize,
+    bwd_size: usize, // backward links (id → record offset), 0 if ONEWAY
     num: usize,
 }
 
@@ -55,58 +59,55 @@ impl<'a> CqdbReader<'a> {
             return None;
         }
 
+        let declared_size = read_u32(buffer, 4) as usize;
+        if !(OFFSET_DATA..=buffer.len()).contains(&declared_size) {
+            return None;
+        }
+        let buffer = &buffer[..declared_size];
+
         let bwd_size = read_u32(buffer, 16) as usize;
         let bwd_offset = read_u32(buffer, 20) as usize;
 
-        // Load hash tables
-        let mut tables: Vec<Table> = Vec::with_capacity(NUM_TABLES);
+        // Record hash table locations without copying bucket arrays.
+        let mut tables = [Table::default(); NUM_TABLES];
         let mut total_records = 0usize;
-        for i in 0..NUM_TABLES {
+        for (i, table) in tables.iter_mut().enumerate().take(NUM_TABLES) {
             let ref_offset = HEADER_SIZE + i * 8;
             let tbl_offset = read_u32(buffer, ref_offset) as usize;
             let tbl_num = read_u32(buffer, ref_offset + 4) as usize;
 
             if tbl_offset != 0 && tbl_num != 0 {
-                let mut buckets = Vec::with_capacity(tbl_num);
-                for j in 0..tbl_num {
-                    let bo = tbl_offset + j * 8;
-                    if bo + 8 > buffer.len() {
-                        return None;
-                    }
-                    buckets.push(Bucket {
-                        hash: read_u32(buffer, bo),
-                        offset: read_u32(buffer, bo + 4),
-                    });
+                let table_bytes = 8usize.checked_mul(tbl_num)?;
+                let table_end = tbl_offset.checked_add(table_bytes)?;
+                if table_end > buffer.len() {
+                    return None;
                 }
                 // Actual record count = tbl_num / 2 (tables are 2× overallocated)
                 total_records += tbl_num / 2;
-                tables.push(Table { buckets });
-            } else {
-                tables.push(Table {
-                    buckets: Vec::new(),
-                });
+                *table = Table {
+                    offset: tbl_offset,
+                    num_buckets: tbl_num,
+                };
             }
         }
 
-        // Load backward links
-        let bwd = if bwd_offset != 0 && bwd_size > 0 {
-            let mut v = Vec::with_capacity(bwd_size);
-            for i in 0..bwd_size {
-                let off = bwd_offset + i * 4;
-                if off + 4 > buffer.len() {
-                    return None;
-                }
-                v.push(read_u32(buffer, off));
+        // Validate backward links without copying them.
+        let (bwd_offset, bwd_size) = if bwd_offset != 0 && bwd_size > 0 {
+            let bwd_bytes = 4usize.checked_mul(bwd_size)?;
+            let bwd_end = bwd_offset.checked_add(bwd_bytes)?;
+            if bwd_end > buffer.len() {
+                return None;
             }
-            v
+            (bwd_offset, bwd_size)
         } else {
-            Vec::new()
+            (0, 0)
         };
 
         Some(CqdbReader {
             buffer,
             tables,
-            bwd,
+            bwd_offset,
+            bwd_size,
             num: total_records,
         })
     }
@@ -116,26 +117,28 @@ impl<'a> CqdbReader<'a> {
         let hv = hash_string(s);
         let t = (hv % NUM_TABLES as u32) as usize;
         let table = &self.tables[t];
-        let n = table.buckets.len();
+        let n = table.num_buckets;
         if n == 0 {
             return None;
         }
 
         let mut k = ((hv >> 8) % n as u32) as usize;
         loop {
-            let bucket = &table.buckets[k];
-            if bucket.offset == 0 {
+            let bucket_offset = table.offset.checked_add(8usize.checked_mul(k)?)?;
+            let bucket_hash = read_u32_checked(self.buffer, bucket_offset)?;
+            let record_offset = read_u32_checked(self.buffer, bucket_offset + 4)?;
+            if record_offset == 0 {
                 return None; // empty slot = not found
             }
-            if bucket.hash == hv {
+            if bucket_hash == hv {
                 // Verify string match
-                let off = bucket.offset as usize;
+                let off = record_offset as usize;
                 if off + 8 > self.buffer.len() {
                     return None;
                 }
                 let id = read_u32(self.buffer, off) as i32;
                 let ksize = read_u32(self.buffer, off + 4) as usize;
-                if off + 8 + ksize > self.buffer.len() {
+                if ksize == 0 || off + 8 + ksize > self.buffer.len() {
                     return None;
                 }
                 let key = &self.buffer[off + 8..off + 8 + ksize - 1]; // exclude null
@@ -149,10 +152,13 @@ impl<'a> CqdbReader<'a> {
 
     /// Look up a string by its integer ID.
     pub fn to_string(&self, id: i32) -> Option<&str> {
-        if id < 0 || (id as usize) >= self.bwd.len() {
+        if id < 0 || (id as usize) >= self.bwd_size {
             return None;
         }
-        let offset = self.bwd[id as usize] as usize;
+        let bwd_pos = self
+            .bwd_offset
+            .checked_add(4usize.checked_mul(id as usize)?)?;
+        let offset = read_u32_checked(self.buffer, bwd_pos)? as usize;
         if offset == 0 {
             return None;
         }
@@ -331,6 +337,17 @@ mod tests {
         let mut buf = vec![0u8; OFFSET_DATA];
         buf[0..4].copy_from_slice(b"XXXX");
         assert!(CqdbReader::open(&buf).is_none());
+    }
+
+    #[test]
+    fn test_cqdb_open_rejects_declared_size_past_buffer() {
+        let mut writer = CqdbWriter::new(0);
+        writer.put("B-NP", 0);
+        let mut data = writer.close();
+        let declared_size = (data.len() as u32) + 1;
+        data[4..8].copy_from_slice(&declared_size.to_le_bytes());
+
+        assert!(CqdbReader::open(&data).is_none());
     }
 
     #[test]

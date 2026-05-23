@@ -496,6 +496,20 @@ fn tag_unknown_reference_label_matches_c() {
 }
 
 #[test]
+fn tag_test_unknown_reference_label_matches_c() {
+    skip_without_c!();
+    let tmp = tempfile::tempdir().unwrap();
+    let input = tmp.path().join("unknown_label_test.txt");
+    std::fs::write(&input, "UNKNOWN\tw[0]=the\nB-NP\tpos[0]=DT\n\n").unwrap();
+    let input = input.to_str().unwrap();
+    let model = test_data("model_c.bin");
+
+    let c = run_c(&["tag", "-m", &model, "-t", input]);
+    let rs = run_rust(&["tag", "-m", &model, "-t", input]);
+    assert_tag_test_output_matches(&c, &rs, "tag -t unknown reference label");
+}
+
+#[test]
 fn tag_invalid_numeric_value_matches_c_atof() {
     skip_without_c!();
     let tmp = tempfile::tempdir().unwrap();
@@ -828,6 +842,15 @@ fn dump_ignores_extra_args_like_c() {
 }
 
 #[test]
+fn dump_post_positional_options_are_ignored_like_c() {
+    skip_without_c!();
+    let model = test_data("model_c.bin");
+    let c = run_c(&["dump", &model, "--bad", "-h"]);
+    let rs = run_rust(&["dump", &model, "--bad", "-h"]);
+    assert_identical(&c, &rs, "dump ignores options after model");
+}
+
+#[test]
 fn dump_unusual_symbols_match_c() {
     skip_without_c!();
     assert_iwa_dump_matches_c(
@@ -898,6 +921,64 @@ fn subcommand_help_matches_c() {
             &format!("{command} --help"),
         );
     }
+}
+
+#[test]
+fn subcommand_mixed_help_precedence_matches_c() {
+    skip_without_c!();
+    assert_same_failure(
+        run_c_raw(&["learn", "-Z", "-h"]),
+        run_rust_raw(&["learn", "-Z", "-h"]),
+        "learn unknown option before help",
+    );
+    assert_same_failure(
+        run_c_raw(&["learn", "-a", "nope", "-h"]),
+        run_rust_raw(&["learn", "-a", "nope", "-h"]),
+        "learn unknown algorithm before help",
+    );
+    assert_same_failure(
+        run_c_raw(&["tag", "--bad", "-h"]),
+        run_rust_raw(&["tag", "--bad", "-h"]),
+        "tag unknown option before help",
+    );
+    assert_same_failure(
+        run_c_raw(&["dump", "--bad", "-h"]),
+        run_rust_raw(&["dump", "--bad", "-h"]),
+        "dump unknown option before help",
+    );
+    assert_same_failure(
+        run_c_raw(&["dump", "-h", "--bad"]),
+        run_rust_raw(&["dump", "-h", "--bad"]),
+        "dump unknown option after help flag",
+    );
+}
+
+#[test]
+fn post_positional_options_match_c() {
+    skip_without_c!();
+    let model = test_data("model_c.bin");
+    let input = test_data("test.txt");
+
+    let c = run_c_raw(&["learn", &input, "-h"]);
+    let rs = run_rust_raw(&["learn", &input, "-h"]);
+    assert!(!c.status.success(), "C should fail opening post-data -h");
+    assert!(
+        !rs.status.success(),
+        "Rust should fail opening post-data -h"
+    );
+    assert_identical(
+        &String::from_utf8(c.stderr).unwrap(),
+        &String::from_utf8(rs.stderr).unwrap(),
+        "learn treats -h after data as data: stderr",
+    );
+
+    let c = run_c(&["tag", "-m", &model, &input, "-h", "/no/such/input"]);
+    let rs = run_rust(&["tag", "-m", &model, &input, "-h", "/no/such/input"]);
+    assert_identical(&c, &rs, "tag ignores extra operands after input");
+
+    let c = run_c(&["tag", "-m", &model, &input, "--bad"]);
+    let rs = run_rust(&["tag", "-m", &model, &input, "--bad"]);
+    assert_identical(&c, &rs, "tag ignores post-positional option");
 }
 
 #[test]
@@ -1030,6 +1111,12 @@ fn lbfgs_core_log(output: &Output) -> Vec<String> {
                 || line.starts_with("Line search step: ")
                 || line.starts_with("L-BFGS resulted")
                 || line.starts_with("L-BFGS terminated")
+                || line.starts_with("Holdout group: ")
+                || line.starts_with("Performance by label")
+                || line.starts_with("    ")
+                || line.starts_with("Macro-average precision")
+                || line.starts_with("Item accuracy: ")
+                || line.starts_with("Instance accuracy: ")
         })
         .map(str::to_string)
         .collect()
@@ -1120,6 +1207,93 @@ fn learn_lbfgs_parameter_matrix_core_logs_match_c() {
 }
 
 #[test]
+fn learn_lbfgs_holdout_log_matches_c() {
+    skip_without_c!();
+    let train = test_data("train.txt");
+    let test = test_data("test.txt");
+
+    let c = Command::new(c_bin())
+        .args([
+            "learn",
+            "-a",
+            "lbfgs",
+            "-e",
+            "2",
+            "-p",
+            "max_iterations=1",
+            &train,
+            &test,
+        ])
+        .env("LD_LIBRARY_PATH", c_lib_path())
+        .output()
+        .expect("spawn C lbfgs holdout");
+    assert!(c.status.success(), "C lbfgs holdout failed");
+
+    let rs = Command::new(rust_bin())
+        .args([
+            "learn",
+            "-a",
+            "lbfgs",
+            "-e",
+            "2",
+            "-p",
+            "max_iterations=1",
+            &train,
+            &test,
+        ])
+        .output()
+        .expect("spawn Rust lbfgs holdout");
+    assert!(rs.status.success(), "Rust lbfgs holdout failed");
+
+    assert_eq!(lbfgs_core_log(&c), lbfgs_core_log(&rs), "lbfgs holdout log");
+}
+
+#[test]
+fn learn_lbfgs_max_iteration_model_matches_c() {
+    skip_without_c!();
+    let train = test_data("train.txt");
+    let test = test_data("test.txt");
+    let tmp = tempfile::tempdir().unwrap();
+    let c_model = tmp.path().join("c_lbfgs_maxiter.bin");
+    let rs_model = tmp.path().join("rs_lbfgs_maxiter.bin");
+
+    let c = Command::new(c_bin())
+        .args([
+            "learn",
+            "-a",
+            "lbfgs",
+            "-p",
+            "max_iterations=1",
+            "-m",
+            c_model.to_str().unwrap(),
+            &train,
+        ])
+        .env("LD_LIBRARY_PATH", c_lib_path())
+        .output()
+        .expect("spawn C lbfgs max-iteration train");
+    assert!(c.status.success(), "C lbfgs max-iteration train failed");
+
+    let rs = Command::new(rust_bin())
+        .args([
+            "learn",
+            "-a",
+            "lbfgs",
+            "-p",
+            "max_iterations=1",
+            "-m",
+            rs_model.to_str().unwrap(),
+            &train,
+        ])
+        .output()
+        .expect("spawn Rust lbfgs max-iteration train");
+    assert!(rs.status.success(), "Rust lbfgs max-iteration train failed");
+
+    let c = run_c(&["tag", "-m", c_model.to_str().unwrap(), "-p", "-l", &test]);
+    let rs = run_rust(&["tag", "-m", rs_model.to_str().unwrap(), "-p", "-l", &test]);
+    assert_identical(&c, &rs, "lbfgs max-iteration best weights");
+}
+
+#[test]
 fn learn_l2sgd_calibration_parameters_are_accepted_like_c() {
     skip_without_c!();
     let train = test_data("train.txt");
@@ -1197,6 +1371,12 @@ fn l2sgd_core_log(output: &Output) -> Vec<String> {
                 || line.starts_with("Learning rate (eta): ")
                 || line.starts_with("Total number of feature updates: ")
                 || line.starts_with("SGD terminated")
+                || line.starts_with("Holdout group: ")
+                || line.starts_with("Performance by label")
+                || line.starts_with("    ")
+                || line.starts_with("Macro-average precision")
+                || line.starts_with("Item accuracy: ")
+                || line.starts_with("Instance accuracy: ")
         })
         .map(str::to_string)
         .collect()
@@ -1272,6 +1452,85 @@ fn learn_l2sgd_calibration_variant_logs_match_c() {
             "l2sgd calibration variant {name}"
         );
     }
+}
+
+#[test]
+fn learn_l2sgd_holdout_log_matches_c() {
+    skip_without_c!();
+    let train = test_data("train.txt");
+    let test = test_data("test.txt");
+    let params = [
+        "max_iterations=1",
+        "calibration.samples=2",
+        "calibration.candidates=1",
+        "calibration.max_trials=3",
+    ];
+
+    let mut c_cmd = Command::new(c_bin());
+    c_cmd.args(["learn", "-a", "l2sgd", "-e", "2"]);
+    for param in params {
+        c_cmd.args(["-p", param]);
+    }
+    let c = c_cmd
+        .args([&train, &test])
+        .env("LD_LIBRARY_PATH", c_lib_path())
+        .output()
+        .expect("spawn C l2sgd holdout");
+    assert!(c.status.success(), "C l2sgd holdout failed");
+
+    let mut rs_cmd = Command::new(rust_bin());
+    rs_cmd.args(["learn", "-a", "l2sgd", "-e", "2"]);
+    for param in params {
+        rs_cmd.args(["-p", param]);
+    }
+    let rs = rs_cmd
+        .args([&train, &test])
+        .output()
+        .expect("spawn Rust l2sgd holdout");
+    assert!(rs.status.success(), "Rust l2sgd holdout failed");
+
+    assert_eq!(l2sgd_core_log(&c), l2sgd_core_log(&rs), "l2sgd holdout log");
+}
+
+#[test]
+fn learn_l2sgd_zero_iterations_final_loss_matches_c() {
+    skip_without_c!();
+    let train = test_data("train.txt");
+    let params = [
+        "max_iterations=0",
+        "calibration.samples=2",
+        "calibration.candidates=1",
+        "calibration.max_trials=3",
+    ];
+
+    let mut c_cmd = Command::new(c_bin());
+    c_cmd.args(["learn", "-a", "l2sgd"]);
+    for param in params {
+        c_cmd.args(["-p", param]);
+    }
+    let c = c_cmd
+        .arg(&train)
+        .env("LD_LIBRARY_PATH", c_lib_path())
+        .output()
+        .expect("spawn C l2sgd zero iterations");
+    assert!(c.status.success(), "C l2sgd zero iterations failed");
+
+    let mut rs_cmd = Command::new(rust_bin());
+    rs_cmd.args(["learn", "-a", "l2sgd"]);
+    for param in params {
+        rs_cmd.args(["-p", param]);
+    }
+    let rs = rs_cmd
+        .arg(&train)
+        .output()
+        .expect("spawn Rust l2sgd zero iterations");
+    assert!(rs.status.success(), "Rust l2sgd zero iterations failed");
+
+    assert_eq!(
+        l2sgd_core_log(&c),
+        l2sgd_core_log(&rs),
+        "l2sgd zero iterations log"
+    );
 }
 
 #[test]
@@ -1940,6 +2199,7 @@ fn learn_iwa_weight_declarations_match_c() {
         ("invalid", "@weight:not-a-number\nA\tx\n\n"),
         ("multiple", "@weight:0\n@weight:2\nA\tx\n\n"),
         ("after_item", "A\tx\n@weight:2\n\n"),
+        ("trailing_fields", "@weight:2\tA\tx\n\n"),
     ];
 
     for (name, data) in cases {
@@ -2030,6 +2290,16 @@ fn learn_iwa_field_edge_cases_match_c() {
         let input = PathBuf::from(test_data(fixture));
         assert_iwa_file_dump_matches_c(&input, &["max_iterations=0"], ctx);
     }
+}
+
+#[test]
+fn learn_iwa_unescaped_second_colon_matches_c_streaming() {
+    skip_without_c!();
+    assert_iwa_dump_matches_c(
+        "A\ta:2:tail\tb\n\n",
+        &["max_iterations=1"],
+        "IWA unescaped second colon resumes field scanning",
+    );
 }
 
 #[test]

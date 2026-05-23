@@ -1,6 +1,4 @@
 pub const APP_NAME: &str = "crfsuite-compliant-rs";
-pub const APP_VERSION: &str = "0.12.2";
-pub const APP_ABOUT: &str = "CRFsuite - Conditional Random Fields";
 
 pub const DEFAULT_MODEL_TYPE: &str = "1d";
 pub const DEFAULT_LEARN_ALGORITHM: &str = crate::learn_params::ALGO_LBFGS;

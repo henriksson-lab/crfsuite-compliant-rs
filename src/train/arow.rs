@@ -3,10 +3,17 @@
 use crate::crf1d::encode::Crf1dEncoder;
 use crate::train::{HoldoutFn, LogFn};
 
+#[derive(Clone, Copy)]
+struct SparseDeltaEntry {
+    idx: usize,
+    value: f64,
+    order: usize,
+}
+
 #[allow(clippy::too_many_arguments)]
 pub fn train_arow(
     encoder: &mut Crf1dEncoder,
-    instances: &mut [crate::types::Instance],
+    instances: &[crate::types::Instance],
     variance: f64,
     gamma: f64,
     max_iterations: i32,
@@ -18,15 +25,14 @@ pub fn train_arow(
     let n = instances.len();
     let mut mean = vec![0.0f64; k];
     let mut cov = vec![variance; k];
-    let mut encoded_instances = encoder.encode_instances(instances);
 
     // Pre-allocate reusable buffers
     let max_t = instances.iter().map(|i| i.num_items()).max().unwrap_or(0);
     let mut pred = vec![0i32; max_t];
-    let mut delta = vec![0.0f64; k];
-    let mut used = vec![false; k];
-    let mut active_indices: Vec<usize> = Vec::with_capacity(k / 4);
+    let mut delta_entries: Vec<SparseDeltaEntry> = Vec::with_capacity(1024);
+    let mut active_deltas: Vec<SparseDeltaEntry> = Vec::with_capacity(1024);
     let mut transitions_dirty = true;
+    let mut order: Vec<usize> = (0..n).collect();
 
     (log)("Adaptive Regularization of Weights (AROW)\n");
     (log)(&format!("variance: {:.6}\n", variance));
@@ -37,72 +43,78 @@ pub fn train_arow(
     for epoch in 1..=max_iterations {
         for i in 0..n {
             let j = crate::rng::rand_int() % n;
-            instances.swap(i, j);
-            encoded_instances.swap(i, j);
+            order.swap(i, j);
         }
 
         let mut sum_loss = 0.0f64;
 
-        for inst in &encoded_instances {
+        for &inst_idx in &order {
+            let inst = &instances[inst_idx];
             if transitions_dirty {
                 encoder.set_transitions_from_weights(&mean, 1.0);
                 transitions_dirty = false;
             }
-            encoder.set_encoded_instance_from_weights(inst, &mean, 1.0);
+            encoder.set_training_instance_from_weights(inst, &mean, 1.0);
 
-            let t_max = inst.items.len();
+            let t_max = inst.num_items();
             let sv = encoder.viterbi(&mut pred[..t_max]);
+            let d = pred[..t_max]
+                .iter()
+                .zip(inst.labels.iter())
+                .filter(|(p, g)| p != g)
+                .count();
 
-            if pred[..t_max] != inst.labels[..] {
-                let d = pred[..t_max]
-                    .iter()
-                    .zip(inst.labels.iter())
-                    .filter(|(p, g)| p != g)
-                    .count() as f64;
-
+            if d > 0 {
                 let sc = encoder.score(&inst.labels);
-                let cost = (sv - sc) + d;
+                let cost = (sv - sc) + d as f64;
 
                 // Compute delta = F(y) - F(y_pred), track active indices
-                active_indices.clear();
-                encoder.features_on_path_encoded(inst, &inst.labels, |fid, val| {
-                    let idx = fid as usize;
-                    if !used[idx] {
-                        used[idx] = true;
-                        active_indices.push(idx);
-                    }
-                    delta[idx] += inst.weight * val;
+                delta_entries.clear();
+                encoder.features_on_training_path(inst, &inst.labels, |fid, val| {
+                    delta_entries.push(SparseDeltaEntry {
+                        idx: fid as usize,
+                        value: inst.weight * val,
+                        order: delta_entries.len(),
+                    });
                 });
-                encoder.features_on_path_encoded(inst, &pred[..t_max], |fid, val| {
-                    let idx = fid as usize;
-                    if !used[idx] {
-                        used[idx] = true;
-                        active_indices.push(idx);
-                    }
-                    delta[idx] -= inst.weight * val;
+                encoder.features_on_training_path(inst, &pred[..t_max], |fid, val| {
+                    delta_entries.push(SparseDeltaEntry {
+                        idx: fid as usize,
+                        value: -inst.weight * val,
+                        order: delta_entries.len(),
+                    });
                 });
+
+                delta_entries.sort_by_key(|entry| entry.idx);
+                active_deltas.clear();
+                for entry in &delta_entries {
+                    if let Some(last) = active_deltas.last_mut() {
+                        if last.idx == entry.idx {
+                            last.value += entry.value;
+                            continue;
+                        }
+                    }
+                    active_deltas.push(*entry);
+                }
+                active_deltas.sort_by_key(|entry| entry.order);
 
                 // Compute alpha using only active features
                 let mut frac = gamma;
-                for &i in &active_indices {
-                    if delta[i] != 0.0 {
-                        frac += delta[i] * delta[i] * cov[i];
+                for entry in &active_deltas {
+                    let d2 = entry.value * entry.value;
+                    if d2 != 0.0 {
+                        frac += d2 * cov[entry.idx];
                     }
                 }
                 let alpha = cost / frac;
 
                 // Update mean and covariance (only active features)
-                for &i in &active_indices {
-                    if delta[i] != 0.0 {
-                        mean[i] += alpha * cov[i] * delta[i];
-                        cov[i] = 1.0 / (1.0 / cov[i] + delta[i] * delta[i] / gamma);
+                for entry in &active_deltas {
+                    let d2 = entry.value * entry.value;
+                    if d2 != 0.0 {
+                        mean[entry.idx] += alpha * cov[entry.idx] * entry.value;
+                        cov[entry.idx] = 1.0 / (1.0 / cov[entry.idx] + d2 / gamma);
                     }
-                }
-
-                // Clear delta (only active entries)
-                for &i in &active_indices {
-                    delta[i] = 0.0;
-                    used[i] = false;
                 }
 
                 transitions_dirty = true;

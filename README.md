@@ -4,6 +4,7 @@ A pure Rust implementation of [CRFsuite](http://www.chokkan.org/software/crfsuit
 
 This is a Rust port of Naoaki Okazaki's CRFsuite 0.12 [chokkan/crfsuite](https://github.com/chokkan/crfsuite), commit [`a2a1547`](https://github.com/chokkan/crfsuite/commit/a2a1547727985e3aff6a35cffe073f57f0223e9d).
 
+* 2025-05-23: Updated dependency, speed improvements and general audit. speed now on par, benchmarks hopefully more fair
 * 2026-04-27: Translation now passes tests. Ready for use but be vigilant to bugs
 
 ## This is an LLM-mediated faithful (hopefully) translation, not the original code! 
@@ -239,38 +240,39 @@ LABEL3	attr1:value1
 
 ## Performance
 
-These are single-run `bench.sh` timings on `test_data/bench_10k.txt`
-(8.3 MB, 125,183 lines, 10,000 sequences, ~115k items), comparing
-`target/release/crfsuite-compliant-rs` against `crfsuite/frontend/.libs/crfsuite`.
-Treat them as smoke-test measurements, not a portable benchmark claim.
+The previous README table used a synthetic fixture and single-run shell timings, so it is not a benchmark claim. For speed and RSS comparisons against original CRFSuite, use the reproducible benchmark harness instead:
 
-| Task | C (original) | Rust | Result |
-|---|---:|---:|---|
-| Train L-BFGS | 4.029s | 4.191s | Rust 4.0% slower |
-| Train L2-SGD | 110.437s | 113.511s | Rust 2.8% slower |
-| Train Averaged Perceptron | 7.080s | 7.368s | Rust 4.1% slower |
-| Train Passive-Aggressive | 8.542s | 8.853s | Rust 3.6% slower |
-| Train AROW | 9.784s | 9.068s | Rust 7.3% faster |
-| Tag plain labels | 0.370s | 0.193s | Rust 1.9x faster |
-| Tag scores + marginals (`-p -i`) | 0.446s | 0.298s | Rust 1.5x faster |
-| Tag all marginals (`-l`) | 0.828s | 0.585s | Rust 1.4x faster |
-| Tag quiet eval (`-t -q`) | 0.303s | 0.265s | Rust 1.1x faster |
-| Dump | 0.019s | 0.010s | Rust 1.9x faster |
+```sh
+python3 scripts/prepare_conll2000_iwa.py --out-dir .tmp/conll2000
+cargo build --release
+python3 scripts/bench_original_rss.py \
+  --train .tmp/conll2000/train.iwa \
+  --test .tmp/conll2000/test.iwa \
+  --runs 3 \
+  --algos lbfgs,ap,pa,arow,l2sgd \
+  --out-dir benchmarks/conll2000-original-rss
+```
 
-On the same realistic fixture, output parity was checked explicitly:
+The harness prepares real CoNLL-2000 chunking data in CRFSuite IWA format, measures both binaries with `/usr/bin/time -v`, records max RSS, dataset hashes, commands, and output hashes, and compares tag/dump output on a C-trained model. It requires parseable `/usr/bin/time -v` elapsed/RSS output instead of falling back to Python wall-clock timing, and alternates C/Rust execution order across repeated runs to reduce cache/order bias. It refuses `test_data/bench_10k.txt` unless `--allow-synthetic` is passed.
 
-- C-trained L-BFGS model, plain tagging: byte-identical.
-- C-trained L-BFGS model, `tag -p -l`: byte-identical.
-- C-trained L-BFGS model, `dump`: byte-identical.
-- C-trained and Rust-trained L-BFGS model behavior on `tag -p -l`: byte-identical.
-- C-trained and Rust-trained L-BFGS dump output: byte-identical.
+Current local single-run CoNLL-2000 IWA measurements (`211727` training items, `47377` test items) produced:
 
-Observed SHA-256 hashes for the shared outputs:
+Ratios are Rust divided by C; values above `1.00x` mean Rust is slower or uses more memory.
 
-| Output | SHA-256 |
-|---|---|
-| `tag -p -l` | `fdecd00ab5f3a8ea62c7892b71f7d4dc64c8c31ee8746248c053bf0fbb400a5e` |
-| `dump` | `83361a6dad62b7ee1dad85d9c727bafd8a1a4c62d2109a640bf8f269ead42200` |
+| Task | C wall s | Rust wall s | Time ratio | C RSS MiB | Rust RSS MiB | RSS ratio |
+|---|---:|---:|---:|---:|---:|---:|
+| Train L-BFGS | 90.630 | 86.640 | 0.96x | 202.2 | 234.3 | 1.16x |
+| Train AP | 31.520 | 22.710 | 0.72x | 153.4 | 149.6 | 0.98x |
+| Train PA | 32.130 | 25.110 | 0.78x | 153.4 | 152.4 | 0.99x |
+| Train AROW | 30.250 | 21.980 | 0.73x | 153.4 | 146.5 | 0.96x |
+| Train L2SGD | 219.060 | 213.680 | 0.98x | 153.8 | 185.1 | 1.20x |
+| Tag plain | 0.340 | 0.300 | 0.88x | 37.2 | 31.6 | 0.85x |
+| Tag `-p -i` | 0.400 | 0.380 | 0.95x | 37.5 | 31.6 | 0.84x |
+| Tag `-l` | 0.690 | 0.530 | 0.77x | 37.5 | 31.6 | 0.84x |
+| Tag `-t -q` | 0.340 | 0.310 | 0.91x | 37.2 | 31.6 | 0.85x |
+| Dump | 0.240 | 0.190 | 0.79x | 36.9 | 30.9 | 0.84x |
+
+Output parity was byte-identical for tag plain, `-p -i`, `-l`, and dump. For `tag -t -q`, the only difference was the self-reported elapsed-time line, which the harness normalizes because timing is measured externally.
 
 ## Project structure
 

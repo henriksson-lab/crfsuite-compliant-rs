@@ -27,7 +27,7 @@ struct Field {
 /// Parses tab-separated fields from lines, with blank lines separating sequences.
 pub struct IwaReader<R: BufRead> {
     reader: R,
-    line: String,
+    line: Vec<u8>,
     fields: Vec<Field>,
     field_idx: usize,
     state: State,
@@ -45,7 +45,7 @@ impl<R: BufRead> IwaReader<R> {
     pub fn new(reader: R) -> Self {
         IwaReader {
             reader,
-            line: String::new(),
+            line: Vec::new(),
             fields: Vec::with_capacity(16),
             field_idx: 0,
             state: State::Start,
@@ -65,7 +65,7 @@ impl<R: BufRead> IwaReader<R> {
                 }
                 State::Start | State::EndOfItem => {
                     self.line.clear();
-                    match self.reader.read_line(&mut self.line) {
+                    match self.reader.read_until(b'\n', &mut self.line) {
                         Ok(0) => {
                             if self.state == State::EndOfItem {
                                 self.state = State::Done;
@@ -83,7 +83,10 @@ impl<R: BufRead> IwaReader<R> {
                             };
                         }
                         Ok(_) => {
-                            let end = self.line.trim_end_matches('\n').len();
+                            let end = self
+                                .line
+                                .strip_suffix(b"\n")
+                                .map_or(self.line.len(), |line| line.len());
                             if end == 0 {
                                 if self.state == State::EndOfItem {
                                     self.state = State::Start;
@@ -138,65 +141,62 @@ impl<R: BufRead> IwaReader<R> {
 
     fn parse_line(&mut self, end: usize) {
         self.fields.clear();
-        let line = &self.line[..end];
-        for field in line.split('\t') {
-            if field.is_empty() {
+        let bytes = &self.line[..end];
+        let mut i = 0;
+
+        while i < bytes.len() {
+            if bytes[i] == b'\t' {
+                i += 1;
                 continue;
             }
-            let (attr, value) = parse_field(field);
-            self.fields.push(Field { attr, value });
+
+            let mut attr = String::new();
+            while i < bytes.len() && bytes[i] != b'\t' && bytes[i] != b':' {
+                if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                    let next = bytes[i + 1];
+                    if next == b'\\' || next == b':' {
+                        attr.push(next as char);
+                        i += 2;
+                        continue;
+                    }
+                }
+                push_iwa_byte(&mut attr, bytes[i]);
+                i += 1;
+            }
+
+            let mut value = String::new();
+            if i < bytes.len() && bytes[i] == b':' {
+                i += 1;
+                while i < bytes.len() && bytes[i] != b'\t' && bytes[i] != b':' {
+                    if bytes[i] == b'\\' && i + 1 < bytes.len() {
+                        let next = bytes[i + 1];
+                        if next == b'\\' || next == b':' {
+                            value.push(next as char);
+                            i += 2;
+                            continue;
+                        }
+                    }
+                    push_iwa_byte(&mut value, bytes[i]);
+                    i += 1;
+                }
+            }
+
+            if !attr.is_empty() || !value.is_empty() {
+                self.fields.push(Field { attr, value });
+            }
         }
     }
 }
 
-/// Parse a single field into (attr, value) splitting at first unescaped colon.
-fn parse_field(field: &str) -> (String, String) {
-    let bytes = field.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-    let mut attr = String::with_capacity(len);
-
-    while i < len {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < len {
-            let next = bytes[i + 1];
-            if next == b'\\' || next == b':' {
-                attr.push(next as char);
-                i += 2;
-                continue;
-            }
-        }
-        if b == b':' {
-            let value = parse_value(&bytes[i + 1..]);
-            return (attr, value);
-        }
-        attr.push(b as char);
-        i += 1;
-    }
-
-    (attr, String::new())
-}
-
-fn parse_value(bytes: &[u8]) -> String {
-    let mut value = String::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        let b = bytes[i];
-        if b == b'\\' && i + 1 < bytes.len() {
-            let next = bytes[i + 1];
-            if next == b'\\' || next == b':' {
-                value.push(next as char);
-                i += 2;
-                continue;
-            }
-        }
-        if b == b':' {
-            break;
-        }
-        value.push(b as char);
-        i += 1;
-    }
-    value
+/// Map IWA bytes into `String` without UTF-8 validation.
+///
+/// The training/tagging path stores labels and attributes as `String`, so the
+/// byte frontend maps each byte to the Unicode scalar with the same value. This
+/// preserves every input byte in U+0000..U+00FF for later code that knows this
+/// convention; naively writing the String as UTF-8 will not reproduce bytes
+/// >= 0x80.
+fn push_iwa_byte(out: &mut String, byte: u8) {
+    out.push(char::from(byte));
 }
 
 /// Parse a floating point value with C `atof`-style prefix handling.
@@ -340,25 +340,70 @@ mod tests {
     use super::*;
     use std::io::Cursor;
 
+    fn item_fields(input: &str) -> Vec<(String, String)> {
+        item_fields_bytes(input.as_bytes())
+    }
+
+    fn item_fields_bytes(input: &[u8]) -> Vec<(String, String)> {
+        let mut parser = IwaReader::new(Cursor::new(input));
+        assert_eq!(parser.read().token_type, TokenType::Boi);
+        let mut fields = Vec::new();
+        loop {
+            let token = parser.read();
+            match token.token_type {
+                TokenType::Item => fields.push((token.attr, token.value)),
+                TokenType::Eoi => break,
+                other => panic!("unexpected token: {other:?}"),
+            }
+        }
+        fields
+    }
+
     #[test]
-    fn test_parse_field() {
-        assert_eq!(parse_field("attr"), ("attr".to_string(), "".to_string()));
+    fn test_field_parsing() {
         assert_eq!(
-            parse_field("attr:1.0"),
-            ("attr".to_string(), "1.0".to_string())
+            item_fields("attr\n"),
+            vec![("attr".to_string(), "".to_string())]
         );
         assert_eq!(
-            parse_field("a\\:b:val"),
-            ("a:b".to_string(), "val".to_string())
+            item_fields("attr:1.0\n"),
+            vec![("attr".to_string(), "1.0".to_string())]
         );
         assert_eq!(
-            parse_field("attr:a\\:b\\\\c"),
-            ("attr".to_string(), "a:b\\c".to_string())
+            item_fields("a\\:b:val\n"),
+            vec![("a:b".to_string(), "val".to_string())]
         );
         assert_eq!(
-            parse_field("attr:a:b"),
-            ("attr".to_string(), "a".to_string())
+            item_fields("attr:a\\:b\\\\c\n"),
+            vec![("attr".to_string(), "a:b\\c".to_string())]
         );
+        assert_eq!(
+            item_fields("attr:a:b\n"),
+            vec![
+                ("attr".to_string(), "a".to_string()),
+                ("".to_string(), "b".to_string())
+            ]
+        );
+    }
+
+    #[test]
+    fn test_invalid_utf8_bytes_are_not_eof() {
+        let fields = item_fields_bytes(b"L\xff\tA:\x80\n\n");
+        assert_eq!(
+            fields,
+            vec![
+                ("L\u{ff}".to_string(), "".to_string()),
+                ("A".to_string(), "\u{80}".to_string())
+            ]
+        );
+
+        // Residual limitation: the frontend preserves byte values as Unicode
+        // codepoints, but `String::as_bytes` returns their UTF-8 encoding.
+        assert_eq!(
+            fields[0].0.chars().map(u32::from).collect::<Vec<_>>(),
+            [b'L' as u32, 0xff]
+        );
+        assert_ne!(fields[0].0.as_bytes(), b"L\xff");
     }
 
     #[test]

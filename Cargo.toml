@@ -43,6 +43,6 @@ tracehash = ["dep:tracehash"]
 tempfile = "3"
 
 [dependencies]
-liblbfgs-compliant-rs = "0.1.4"
+liblbfgs-compliant-rs = "0.1"
 clap = { version = "4.6", features = ["derive"], optional = true }
 tracehash = { package = "tracehash-rs", version = "0.2", default-features = false, optional = true }

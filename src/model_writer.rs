@@ -1,10 +1,14 @@
 //! CRF1d binary model writer. Produces byte-identical files to the C implementation.
 
+use crate::cqdb::lookup3::hash_string;
 use crate::cqdb::CqdbWriter;
 use crate::crf1d::feature::{Feature, FeatureRefs, FT_STATE};
 
 const HEADER_SIZE: usize = 48;
 const CHUNK_HEADER_SIZE: usize = 12;
+const CQDB_NUM_TABLES: usize = 256;
+const CQDB_OFFSET_DATA: usize = 24 + CQDB_NUM_TABLES * 8;
+const FEATURE_RECORD_SIZE: usize = 20;
 
 fn write_u32(buf: &mut Vec<u8>, val: u32) {
     buf.extend_from_slice(&val.to_le_bytes());
@@ -61,10 +65,23 @@ pub fn write_model(
         }
     }
 
-    let _active_features = j as usize;
+    let active_features = j as usize;
     let active_attrs = b as usize;
 
-    let mut buf: Vec<u8> = vec![0; HEADER_SIZE];
+    let estimated_size = estimate_model_size(ModelSizeInputs {
+        active_features,
+        label_strings,
+        attr_strings,
+        fmap: &fmap,
+        amap: &amap,
+        label_refs,
+        attr_refs,
+        num_labels,
+        num_attrs_orig,
+        active_attrs,
+    });
+    let mut buf: Vec<u8> = Vec::with_capacity(estimated_size);
+    buf.resize(HEADER_SIZE, 0);
 
     // ── Features chunk ─────────��────────────────────────────────────────
     let off_features = buf.len() as u32;
@@ -128,6 +145,9 @@ pub fn write_model(
     let off_attrrefs = buf.len() as u32;
     write_attrref_chunk(&mut buf, b"AFRF", attr_refs, &fmap, &amap, num_attrs_orig);
 
+    drop(fmap);
+    drop(amap);
+
     // ── Write header ───────────────────────���────────────────────────────
     let total_size = buf.len() as u32;
     buf[0..4].copy_from_slice(b"lCRF");
@@ -143,7 +163,109 @@ pub fn write_model(
     buf[40..44].copy_from_slice(&off_labelrefs.to_le_bytes());
     buf[44..48].copy_from_slice(&off_attrrefs.to_le_bytes());
 
+    debug_assert_eq!(buf.len(), estimated_size);
     buf
+}
+
+struct ModelSizeInputs<'a> {
+    active_features: usize,
+    label_strings: &'a [String],
+    attr_strings: &'a [String],
+    fmap: &'a [i32],
+    amap: &'a [i32],
+    label_refs: &'a [FeatureRefs],
+    attr_refs: &'a [FeatureRefs],
+    num_labels: usize,
+    num_attrs_orig: usize,
+    active_attrs: usize,
+}
+
+fn estimate_model_size(input: ModelSizeInputs<'_>) -> usize {
+    let labels_size = estimate_cqdb_size(
+        input.label_strings.iter().map(String::as_str),
+        input.num_labels,
+    );
+    let attrs_size = estimate_cqdb_size(
+        input
+            .attr_strings
+            .iter()
+            .enumerate()
+            .filter_map(|(a, s)| (input.amap[a] >= 0).then_some(s.as_str())),
+        input.active_attrs,
+    );
+    let features_size = CHUNK_HEADER_SIZE + input.active_features * FEATURE_RECORD_SIZE;
+    let labelrefs_size =
+        estimate_featureref_chunk_size(input.label_refs, input.fmap, input.num_labels, true);
+    let attrrefs_size = estimate_attrref_chunk_size(
+        input.attr_refs,
+        input.fmap,
+        input.amap,
+        input.num_attrs_orig,
+        input.active_attrs,
+    );
+
+    let mut size = HEADER_SIZE + features_size + labels_size + attrs_size;
+    size = align4_len(size);
+    size += labelrefs_size;
+    size = align4_len(size);
+    size + attrrefs_size
+}
+
+fn estimate_cqdb_size<'a>(strings: impl Iterator<Item = &'a str>, bwd_num: usize) -> usize {
+    let mut table_counts = [0usize; CQDB_NUM_TABLES];
+    let mut records_size = 0usize;
+
+    for s in strings {
+        records_size += 8 + s.len() + 1;
+        table_counts[(hash_string(s) % CQDB_NUM_TABLES as u32) as usize] += 1;
+    }
+
+    let buckets_size: usize = table_counts.iter().map(|&n| n * 2 * 8).sum();
+    CQDB_OFFSET_DATA + records_size + buckets_size + bwd_num * 4
+}
+
+fn estimate_featureref_chunk_size(
+    refs: &[FeatureRefs],
+    fmap: &[i32],
+    num_entries: usize,
+    label_refs: bool,
+) -> usize {
+    let offset_count = if label_refs {
+        num_entries + 2
+    } else {
+        num_entries
+    };
+    let mut size = CHUNK_HEADER_SIZE + 4 * offset_count;
+    for i in 0..num_entries {
+        let fids = refs.get(i).map_or(&[][..], |refs| refs.fids.as_slice());
+        size += active_refs_size(fids, fmap);
+    }
+    size
+}
+
+fn estimate_attrref_chunk_size(
+    refs: &[FeatureRefs],
+    fmap: &[i32],
+    amap: &[i32],
+    num_attrs_orig: usize,
+    active_attrs: usize,
+) -> usize {
+    let mut size = CHUNK_HEADER_SIZE + 4 * active_attrs;
+    for (a, &mapped) in amap.iter().enumerate().take(num_attrs_orig) {
+        if mapped >= 0 {
+            let fids = refs.get(a).map_or(&[][..], |refs| refs.fids.as_slice());
+            size += active_refs_size(fids, fmap);
+        }
+    }
+    size
+}
+
+fn active_refs_size(fids: &[i32], fmap: &[i32]) -> usize {
+    4 + fids.iter().filter(|&&fid| fmap[fid as usize] >= 0).count() * 4
+}
+
+fn align4_len(len: usize) -> usize {
+    (len + 3) & !3
 }
 
 /// Write a feature reference chunk (LFRF or AFRF for label refs).
@@ -155,7 +277,7 @@ fn write_featureref_chunk(
     num_entries: usize,
 ) {
     let chunk_start = buf.len();
-    // The C code opens with num_labels+2 offset slots for LFRF
+    // CRFsuite's encoder passes L+2 here, even though the model header stores L labels.
     let offset_count = if chunk_id == b"LFRF" {
         num_entries + 2
     } else {
@@ -167,33 +289,13 @@ fn write_featureref_chunk(
     buf.resize(chunk_start + header_and_offsets_size, 0);
 
     // Write data for each ref, recording offsets
-    let mut offsets: Vec<u32> = Vec::with_capacity(num_entries);
     for i in 0..num_entries {
         let offset = buf.len() as u32;
-        offsets.push(offset);
+        let pos = chunk_start + CHUNK_HEADER_SIZE + i * 4;
+        buf[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
 
-        // Count active features
-        let active: Vec<i32> = if i < refs.len() {
-            refs[i]
-                .fids
-                .iter()
-                .filter_map(|&fid| {
-                    let mapped = fmap[fid as usize];
-                    if mapped >= 0 {
-                        Some(mapped)
-                    } else {
-                        None
-                    }
-                })
-                .collect()
-        } else {
-            Vec::new()
-        };
-
-        write_u32(buf, active.len() as u32);
-        for fid in &active {
-            write_u32(buf, *fid as u32);
-        }
+        let fids = refs.get(i).map_or(&[][..], |refs| refs.fids.as_slice());
+        write_active_refs(buf, fids, fmap);
     }
 
     // Backfill chunk header
@@ -201,12 +303,6 @@ fn write_featureref_chunk(
     buf[chunk_start..chunk_start + 4].copy_from_slice(chunk_id);
     buf[chunk_start + 4..chunk_start + 8].copy_from_slice(&chunk_size.to_le_bytes());
     buf[chunk_start + 8..chunk_start + 12].copy_from_slice(&(offset_count as u32).to_le_bytes());
-
-    // Backfill offset array
-    for (i, &off) in offsets.iter().enumerate() {
-        let pos = chunk_start + CHUNK_HEADER_SIZE + i * 4;
-        buf[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
-    }
 }
 
 /// Write an attribute feature reference chunk (AFRF), only for active attributes.
@@ -224,34 +320,15 @@ fn write_attrref_chunk(
     let header_and_offsets_size = CHUNK_HEADER_SIZE + 4 * active_attrs;
     buf.resize(chunk_start + header_and_offsets_size, 0);
 
-    let mut offsets: Vec<(usize, u32)> = Vec::new(); // (mapped_aid, offset)
-
-    for a in 0..num_attrs_orig {
-        if amap[a] >= 0 {
+    for (a, &mapped) in amap.iter().enumerate().take(num_attrs_orig) {
+        if mapped >= 0 {
             let offset = buf.len() as u32;
-            offsets.push((amap[a] as usize, offset));
+            let mapped_aid = mapped as usize;
+            let pos = chunk_start + CHUNK_HEADER_SIZE + mapped_aid * 4;
+            buf[pos..pos + 4].copy_from_slice(&offset.to_le_bytes());
 
-            let active: Vec<i32> = if a < refs.len() {
-                refs[a]
-                    .fids
-                    .iter()
-                    .filter_map(|&fid| {
-                        let mapped = fmap[fid as usize];
-                        if mapped >= 0 {
-                            Some(mapped)
-                        } else {
-                            None
-                        }
-                    })
-                    .collect()
-            } else {
-                Vec::new()
-            };
-
-            write_u32(buf, active.len() as u32);
-            for fid in &active {
-                write_u32(buf, *fid as u32);
-            }
+            let fids = refs.get(a).map_or(&[][..], |refs| refs.fids.as_slice());
+            write_active_refs(buf, fids, fmap);
         }
     }
 
@@ -260,10 +337,16 @@ fn write_attrref_chunk(
     buf[chunk_start..chunk_start + 4].copy_from_slice(chunk_id);
     buf[chunk_start + 4..chunk_start + 8].copy_from_slice(&chunk_size.to_le_bytes());
     buf[chunk_start + 8..chunk_start + 12].copy_from_slice(&(active_attrs as u32).to_le_bytes());
+}
 
-    // Backfill offset array
-    for (mapped_aid, off) in &offsets {
-        let pos = chunk_start + CHUNK_HEADER_SIZE + mapped_aid * 4;
-        buf[pos..pos + 4].copy_from_slice(&off.to_le_bytes());
+fn write_active_refs(buf: &mut Vec<u8>, fids: &[i32], fmap: &[i32]) {
+    let active_count = fids.iter().filter(|&&fid| fmap[fid as usize] >= 0).count();
+    write_u32(buf, active_count as u32);
+
+    for &fid in fids {
+        let mapped = fmap[fid as usize];
+        if mapped >= 0 {
+            write_u32(buf, mapped as u32);
+        }
     }
 }
