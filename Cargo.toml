@@ -1,6 +1,6 @@
 [package]
 name = "crfsuite-compliant-rs"
-version = "0.4.0"
+version = "0.4.1"
 edition = "2021"
 description = "Pure Rust implementation of CRFsuite (Conditional Random Fields) for labeling sequential data"
 license = "BSD-3-Clause"
@@ -9,19 +9,19 @@ keywords = ["crf", "machine-learning", "nlp", "sequence-labeling"]
 categories = ["science", "text-processing", "algorithms"]
 rust-version = "1.79"
 include = [
-    "src/**/*",
-    "tests/**/*",
-    "test_data/train.txt",
-    "test_data/test.txt",
-    "test_data/multi_sequence.txt",
-    "test_data/single_item.txt",
-    "test_data/model_c.bin",
-    "test_data/iwa_edge_fields.txt",
-    "test_data/iwa_edge_weights.txt",
-    "test_data/iwa_escaped_fields.txt",
-    "Cargo.toml",
-    "LICENSE.md",
-    "README.md",
+    "/src/**/*",
+    "/tests/**/*",
+    "/test_data/train.txt",
+    "/test_data/test.txt",
+    "/test_data/multi_sequence.txt",
+    "/test_data/single_item.txt",
+    "/test_data/model_c.bin",
+    "/test_data/iwa_edge_fields.txt",
+    "/test_data/iwa_edge_weights.txt",
+    "/test_data/iwa_escaped_fields.txt",
+    "/Cargo.toml",
+    "/LICENSE.md",
+    "/README.md",
 ]
 
 [lib]
