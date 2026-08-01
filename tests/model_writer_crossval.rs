@@ -3,24 +3,33 @@
 use crfsuite_compliant_rs::crf1d::feature::{self, Feature, FT_STATE, FT_TRANS};
 use crfsuite_compliant_rs::model::ModelReader;
 use crfsuite_compliant_rs::model_writer;
+#[cfg(not(windows))]
 use std::path::PathBuf;
+#[cfg(not(windows))]
 use std::process::Command;
 
+#[cfg(not(windows))]
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+#[cfg(not(windows))]
 fn rust_bin() -> PathBuf {
     if let Some(bin) = option_env!("CARGO_BIN_EXE_crfsuite-compliant-rs") {
         return PathBuf::from(bin);
     }
-    project_root().join("target/debug/crfsuite-compliant-rs")
+    project_root().join(format!(
+        "target/debug/crfsuite-compliant-rs{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
+#[cfg(not(windows))]
 fn c_bin() -> PathBuf {
     project_root().join("crfsuite/frontend/.libs/crfsuite")
 }
 
+#[cfg(not(windows))]
 fn c_lib_path() -> PathBuf {
     project_root().join("crfsuite/lib/crf/.libs")
 }
@@ -370,6 +379,7 @@ fn test_unusual_weight_bits_roundtrip() {
 }
 
 #[test]
+#[cfg(not(windows))]
 fn test_minimal_trained_model_bytes_match_c() {
     if !c_bin().exists() {
         eprintln!("SKIP: C crfsuite binary not found");

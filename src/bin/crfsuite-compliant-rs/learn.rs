@@ -1,6 +1,7 @@
 use std::fs::File;
 use std::io::{self, Write};
 
+use crfsuite_compliant_rs::rng::TrainerRng;
 use crfsuite_compliant_rs::train;
 
 use crate::cli_meta::DEFAULT_MODEL_TYPE;
@@ -22,6 +23,7 @@ pub struct LearnArgs {
     pub split: i32,
     pub holdout: i32,
     pub cross_validate: bool,
+    pub seed: u64,
     pub help_params: bool,
     pub input_files: Vec<String>,
 }
@@ -43,7 +45,8 @@ pub fn run_learn(args: LearnArgs) -> Result<(), Box<dyn std::error::Error>> {
     }
     validate_params(algorithm, &args.params)?;
 
-    let data = load_training_data(&args.input_files, args.split)?;
+    let mut rng = TrainerRng::seeded(args.seed);
+    let data = load_training_data(&args.input_files, args.split, &mut rng)?;
 
     if args.cross_validate {
         for holdout in 0..data.groups {
@@ -65,6 +68,7 @@ pub fn run_learn(args: LearnArgs) -> Result<(), Box<dyn std::error::Error>> {
                     model_path: "",
                 },
                 &mut log,
+                &mut rng,
             )?;
             (log)("\n");
         }
@@ -82,6 +86,7 @@ pub fn run_learn(args: LearnArgs) -> Result<(), Box<dyn std::error::Error>> {
                 model_path: &args.model_path,
             },
             &mut log,
+            &mut rng,
         )?;
     }
 

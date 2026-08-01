@@ -18,6 +18,7 @@ enum Commands {
         split: String,
         holdout: Option<String>,
         cross_validate: bool,
+        seed: String,
         help_params: bool,
         command_help: bool,
         files: Vec<String>,
@@ -60,6 +61,7 @@ fn main() {
             split,
             holdout,
             cross_validate,
+            seed,
             help_params,
             command_help,
             files,
@@ -100,6 +102,7 @@ fn main() {
                     .map(|value| iwa::atoi(value) - 1)
                     .unwrap_or(-1),
                 cross_validate,
+                seed: parse_seed(&seed),
                 help_params,
                 input_files: files,
             })
@@ -175,6 +178,7 @@ fn parse_learn(args: &[String]) -> Commands {
     let mut split = "0".to_string();
     let mut holdout = None;
     let mut cross_validate = false;
+    let mut seed = crfsuite_compliant_rs::rng::DEFAULT_SEED.to_string();
     let mut help_params = false;
     let mut command_help = false;
     let mut files = Vec::new();
@@ -201,6 +205,7 @@ fn parse_learn(args: &[String]) -> Commands {
                 "split" => split = long_value(name, value, args, &mut i),
                 "holdout" => holdout = Some(long_value(name, value, args, &mut i)),
                 "cross-validate" => reject_long_value(name, value, &mut cross_validate),
+                "seed" => seed = long_value(name, value, args, &mut i),
                 "help" => reject_long_value(name, value, &mut command_help),
                 cli_meta::HELP_PARAMS_LONG | cli_meta::HELP_PARAMS_ALIAS => {
                     reject_long_value(name, value, &mut help_params)
@@ -265,6 +270,7 @@ fn parse_learn(args: &[String]) -> Commands {
         split,
         holdout,
         cross_validate,
+        seed,
         help_params,
         command_help,
         files,
@@ -425,6 +431,13 @@ fn missing_option_value(option: &str) -> ! {
 fn unrecognized_option(option: &str) -> ! {
     eprintln!("Unrecognized option {option}");
     std::process::exit(1);
+}
+
+fn parse_seed(value: &str) -> u64 {
+    value.parse::<u64>().unwrap_or_else(|_| {
+        eprintln!("Invalid seed: {value}");
+        std::process::exit(1);
+    })
 }
 
 fn return_error(message: String) -> ! {

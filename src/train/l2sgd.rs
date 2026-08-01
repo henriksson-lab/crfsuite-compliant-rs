@@ -1,15 +1,11 @@
 //! L2-regularized stochastic gradient descent.
 
 use std::fmt::Write;
-use std::os::raw::c_int;
 
 use crate::crf1d::encode::{Crf1dEncoder, EncodedBatch};
+use crate::rng::TrainerRng;
 use crate::train::{HoldoutFn, LogFn};
 use crate::types::Instance;
-
-unsafe extern "C" {
-    fn rand() -> c_int;
-}
 
 pub struct L2SgdOptions {
     pub c2: f64,
@@ -29,6 +25,7 @@ pub fn train_l2sgd(
     options: &L2SgdOptions,
     log: &mut LogFn,
     holdout: Option<&mut HoldoutFn<'_>>,
+    rng: &mut TrainerRng,
 ) -> Vec<f64> {
     let k = encoder.num_features;
     let n = instances.len();
@@ -51,6 +48,7 @@ pub fn train_l2sgd(
         lambda,
         options,
         log,
+        rng,
     );
     let loss = l2sgd_epochs(
         encoder,
@@ -65,6 +63,7 @@ pub fn train_l2sgd(
         options.delta,
         log,
         holdout,
+        rng,
     );
 
     (log)(&format!("Loss: {}\n", format_c_loss(loss)));
@@ -87,6 +86,7 @@ fn l2sgd_epochs(
     epsilon: f64,
     log: &mut LogFn,
     mut holdout: Option<&mut HoldoutFn<'_>>,
+    rng: &mut TrainerRng,
 ) -> f64 {
     let k = encoder.num_features;
     let mut t = 0.0f64;
@@ -101,7 +101,7 @@ fn l2sgd_epochs(
 
     for epoch in 1..=num_epochs {
         (log)(&format!("***** Epoch #{} *****\n", epoch));
-        shuffle_perm_like_c(perm);
+        rng.shuffle(perm);
 
         let mut sum_loss = 0.0f64;
         for &idx in perm.iter().take(n) {
@@ -213,6 +213,7 @@ fn l2sgd_calibration_epoch(
     sum_loss + 0.5 * lambda * norm2 * n as f64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn l2sgd_calibration(
     encoder: &mut Crf1dEncoder,
     instances: &EncodedBatch,
@@ -221,6 +222,7 @@ fn l2sgd_calibration(
     lambda: f64,
     options: &L2SgdOptions,
     log: &mut LogFn,
+    rng: &mut TrainerRng,
 ) -> f64 {
     let mut dec = false;
     let mut trials = 1;
@@ -247,7 +249,7 @@ fn l2sgd_calibration(
         options.calibration_max_trials
     ));
 
-    shuffle_perm_like_c(perm);
+    rng.shuffle(perm);
     w.fill(0.0);
 
     let mut init_loss = 0.0;
@@ -304,14 +306,6 @@ fn l2sgd_calibration(
     (log)("Seconds required: 0.000\n\n");
 
     1.0 / (lambda * best_eta)
-}
-
-fn shuffle_perm_like_c(perm: &mut [usize]) {
-    let n = perm.len();
-    for i in 0..n {
-        let j = unsafe { rand() as usize } % n;
-        perm.swap(i, j);
-    }
 }
 
 fn format_c_loss(value: f64) -> String {

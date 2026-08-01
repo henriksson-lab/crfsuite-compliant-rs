@@ -8,6 +8,8 @@
 //!   cargo build -p crfsuite-cli
 //!   (cd crfsuite && make)          # builds the C binary
 
+#![cfg(not(windows))]
+
 use std::io::Write;
 use std::path::PathBuf;
 use std::process::{Command, Output, Stdio};
@@ -33,7 +35,10 @@ fn rust_bin() -> PathBuf {
         return PathBuf::from(bin);
     }
     let root = project_root();
-    root.join("target/debug/crfsuite-compliant-rs")
+    root.join(format!(
+        "target/debug/crfsuite-compliant-rs{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 fn c_bin() -> PathBuf {
@@ -236,16 +241,27 @@ fn assert_same_cli_help(c: Output, rs: Output, ctx: &str) {
     let rs_stdout = String::from_utf8(rs.stdout).unwrap();
     let c_usage = c_bin().to_string_lossy().to_string();
     let rs_usage = rust_bin().to_string_lossy().to_string();
-    assert_identical(
-        &c_stdout.replace(&c_usage, "<BIN>"),
-        &rs_stdout.replace(&rs_usage, "<BIN>"),
-        &format!("{ctx}: stdout"),
-    );
+    let c_help = normalize_cli_help(ctx, &c_stdout.replace(&c_usage, "<BIN>"));
+    let rs_help = normalize_cli_help(ctx, &rs_stdout.replace(&rs_usage, "<BIN>"));
+    assert_identical(&c_help, &rs_help, &format!("{ctx}: stdout"));
     assert_identical(
         &String::from_utf8(c.stderr).unwrap(),
         &String::from_utf8(rs.stderr).unwrap(),
         &format!("{ctx}: stderr"),
     );
+}
+
+fn normalize_cli_help(ctx: &str, output: &str) -> String {
+    if matches!(ctx, "learn -h" | "learn --help") {
+        output
+            .lines()
+            .filter(|line| !line.contains("--seed=N"))
+            .collect::<Vec<_>>()
+            .join("\n")
+            + if output.ends_with('\n') { "\n" } else { "" }
+    } else {
+        output.to_string()
+    }
 }
 
 fn train_iwa_with_params(
@@ -561,8 +577,7 @@ fn learn_holdout_excludes_group_like_c() {
 }
 
 #[test]
-fn learn_split_holdout_uses_c_rand_shuffle() {
-    skip_without_c!();
+fn learn_split_holdout_uses_deterministic_rust_shuffle() {
     let tmp = tempfile::tempdir().unwrap();
     let input = tmp.path().join("split.iwa");
     std::fs::write(
@@ -576,11 +591,10 @@ B\ta4\n\n\
 C\ta5\n\n",
     )
     .unwrap();
-    let c_model = tmp.path().join("c_split.bin");
-    let rs_model = tmp.path().join("rs_split.bin");
 
-    let c = Command::new(c_bin())
-        .args([
+    let run_split = |model: &std::path::Path, seed_args: &[&str]| {
+        let mut cmd = Command::new(rust_bin());
+        cmd.args([
             "learn",
             "-a",
             "lbfgs",
@@ -591,44 +605,49 @@ C\ta5\n\n",
             "-p",
             "max_iterations=0",
             "-m",
-            c_model.to_str().unwrap(),
-            input.to_str().unwrap(),
-        ])
-        .env("LD_LIBRARY_PATH", c_lib_path())
-        .output()
-        .expect("spawn C split holdout train");
-    assert!(c.status.success(), "C split holdout train failed");
+            model.to_str().unwrap(),
+        ]);
+        cmd.args(seed_args);
+        cmd.arg(input.to_str().unwrap());
+        let output = cmd.output().expect("spawn Rust split holdout train");
+        assert!(
+            output.status.success(),
+            "Rust split holdout train failed: {}",
+            String::from_utf8_lossy(&output.stderr)
+        );
+    };
 
-    let rs = Command::new(rust_bin())
-        .args([
-            "learn",
-            "-a",
-            "lbfgs",
-            "-g",
-            "3",
-            "-e",
-            "2",
-            "-p",
-            "max_iterations=0",
-            "-m",
-            rs_model.to_str().unwrap(),
-            input.to_str().unwrap(),
-        ])
-        .output()
-        .expect("spawn Rust split holdout train");
-    assert!(rs.status.success(), "Rust split holdout train failed");
+    let rs_model_a = tmp.path().join("rs_split_a.bin");
+    let rs_model_b = tmp.path().join("rs_split_b.bin");
+    let rs_model_seed0 = tmp.path().join("rs_split_seed0.bin");
+    let rs_model_seed0_eq = tmp.path().join("rs_split_seed0_eq.bin");
+    let rs_model_seed1 = tmp.path().join("rs_split_seed1.bin");
 
-    let c = run_c(&["dump", c_model.to_str().unwrap()]);
-    let rs = run_rust(&["dump", rs_model.to_str().unwrap()]);
-    assert_identical(&c, &rs, "learn -g/-e C rand shuffle");
+    run_split(&rs_model_a, &[]);
+    run_split(&rs_model_b, &[]);
+    run_split(&rs_model_seed0, &["--seed", "0"]);
+    run_split(&rs_model_seed0_eq, &["--seed=0"]);
+    run_split(&rs_model_seed1, &["--seed", "1"]);
+
+    let a = run_rust(&["dump", rs_model_a.to_str().unwrap()]);
+    let b = run_rust(&["dump", rs_model_b.to_str().unwrap()]);
+    let seed0 = run_rust(&["dump", rs_model_seed0.to_str().unwrap()]);
+    let seed0_eq = run_rust(&["dump", rs_model_seed0_eq.to_str().unwrap()]);
+    let seed1 = run_rust(&["dump", rs_model_seed1.to_str().unwrap()]);
+    assert_identical(&a, &b, "learn -g/-e Rust shuffle reproducibility");
+    assert_identical(&a, &seed0, "default learn seed should be 0");
+    assert_identical(&a, &seed0_eq, "default learn seed should match --seed=0");
+    assert_ne!(
+        a, seed1,
+        "different learn seeds should alter split shuffling"
+    );
 }
 
 #[test]
-fn learn_split_cross_validation_uses_c_rand_shuffle() {
-    skip_without_c!();
+fn learn_split_cross_validation_uses_deterministic_rust_shuffle() {
     let input = test_data("train.txt");
 
-    let c = run_c_raw(&[
+    let a = run_rust_raw(&[
         "learn",
         "-a",
         "lbfgs",
@@ -639,7 +658,7 @@ fn learn_split_cross_validation_uses_c_rand_shuffle() {
         "max_iterations=1",
         &input,
     ]);
-    let rs = run_rust_raw(&[
+    let b = run_rust_raw(&[
         "learn",
         "-a",
         "lbfgs",
@@ -650,20 +669,26 @@ fn learn_split_cross_validation_uses_c_rand_shuffle() {
         "max_iterations=1",
         &input,
     ]);
-    assert!(c.status.success(), "C split cross validation failed");
-    assert!(rs.status.success(), "Rust split cross validation failed");
+    assert!(
+        a.status.success(),
+        "first Rust split cross validation failed"
+    );
+    assert!(
+        b.status.success(),
+        "second Rust split cross validation failed"
+    );
 
-    let c_stdout = String::from_utf8(c.stdout).unwrap();
-    let rs_stdout = String::from_utf8(rs.stdout).unwrap();
-    let c_lines: Vec<&str> = c_stdout
+    let a_stdout = String::from_utf8(a.stdout).unwrap();
+    let b_stdout = String::from_utf8(b.stdout).unwrap();
+    let a_lines: Vec<&str> = a_stdout
         .lines()
         .filter(|line| line.starts_with("Number of features: ") || line.starts_with("Loss: "))
         .collect();
-    let rs_lines: Vec<&str> = rs_stdout
+    let b_lines: Vec<&str> = b_stdout
         .lines()
         .filter(|line| line.starts_with("Number of features: ") || line.starts_with("Loss: "))
         .collect();
-    assert_eq!(c_lines, rs_lines, "learn -g/-x split metrics differ");
+    assert_eq!(a_lines, b_lines, "learn -g/-x split metrics differ");
 }
 
 #[test]
@@ -1383,6 +1408,7 @@ fn l2sgd_core_log(output: &Output) -> Vec<String> {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_l2sgd_calibration_variant_logs_match_c() {
     skip_without_c!();
     let train = test_data("train.txt");
@@ -1455,6 +1481,7 @@ fn learn_l2sgd_calibration_variant_logs_match_c() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_l2sgd_holdout_log_matches_c() {
     skip_without_c!();
     let train = test_data("train.txt");
@@ -1493,6 +1520,7 @@ fn learn_l2sgd_holdout_log_matches_c() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_l2sgd_zero_iterations_final_loss_matches_c() {
     skip_without_c!();
     let train = test_data("train.txt");
@@ -1534,6 +1562,7 @@ fn learn_l2sgd_zero_iterations_final_loss_matches_c() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_l2sgd_fixed_parameters_match_c_tagging() {
     skip_without_c!();
     let train = test_data("train.txt");
@@ -1746,6 +1775,7 @@ fn assert_online_holdout_log_matches_c(algorithm: &str, params: &[&str]) {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_online_holdout_logs_match_c() {
     skip_without_c!();
     assert_online_holdout_log_matches_c("averaged-perceptron", &["max_iterations=1", "epsilon=0"]);
@@ -1767,6 +1797,7 @@ fn learn_online_holdout_logs_match_c() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_averaged_perceptron_fixed_parameters_match_c_tagging() {
     skip_without_c!();
     assert_fixed_online_trainer_matches_c(
@@ -1776,6 +1807,7 @@ fn learn_averaged_perceptron_fixed_parameters_match_c_tagging() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_averaged_perceptron_fixed_core_log_matches_c() {
     skip_without_c!();
     assert_fixed_online_trainer_log_matches_c(
@@ -1785,6 +1817,7 @@ fn learn_averaged_perceptron_fixed_core_log_matches_c() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_passive_aggressive_fixed_parameters_match_c_tagging() {
     skip_without_c!();
     assert_fixed_online_trainer_matches_c(
@@ -1801,6 +1834,7 @@ fn learn_passive_aggressive_fixed_parameters_match_c_tagging() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_passive_aggressive_fixed_core_log_matches_c() {
     skip_without_c!();
     assert_fixed_online_trainer_log_matches_c(
@@ -1817,6 +1851,7 @@ fn learn_passive_aggressive_fixed_core_log_matches_c() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_arow_fixed_parameters_match_c_tagging() {
     skip_without_c!();
     assert_fixed_online_trainer_matches_c(
@@ -1826,6 +1861,7 @@ fn learn_arow_fixed_parameters_match_c_tagging() {
 }
 
 #[test]
+#[ignore = "Rust uses ChaCha12Rng for shuffled training, so randomized order no longer matches C rand"]
 fn learn_arow_fixed_core_log_matches_c() {
     skip_without_c!();
     assert_fixed_online_trainer_log_matches_c(

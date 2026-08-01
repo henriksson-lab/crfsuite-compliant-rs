@@ -1,16 +1,11 @@
 use std::fs::File;
 use std::io::{self, BufReader};
-use std::os::raw::{c_int, c_uint};
 
 use crfsuite_compliant_rs::quark::Quark;
+use crfsuite_compliant_rs::rng::TrainerRng;
 use crfsuite_compliant_rs::types::{Attribute, Instance, Item};
 
 use crate::iwa::{atof, IwaReader, TokenType};
-
-unsafe extern "C" {
-    fn srand(seed: c_uint);
-    fn rand() -> c_int;
-}
 
 pub struct LoadedData {
     pub instances: Vec<Instance>,
@@ -24,6 +19,7 @@ pub struct LoadedData {
 pub fn load_training_data(
     input_files: &[String],
     split: i32,
+    rng: &mut TrainerRng,
 ) -> Result<LoadedData, Box<dyn std::error::Error>> {
     let mut label_quark = Quark::new();
     let mut attr_quark = Quark::new();
@@ -109,14 +105,7 @@ pub fn load_training_data(
     }
 
     if split > 0 {
-        let n = instances.len();
-        unsafe {
-            srand(0);
-        }
-        for i in 0..n {
-            let j = unsafe { rand() as usize } % n;
-            instances.swap(i, j);
-        }
+        rng.shuffle(&mut instances);
         for (i, inst) in instances.iter_mut().enumerate() {
             inst.group = i as i32 % split;
         }
@@ -158,7 +147,8 @@ mod tests {
         )
         .expect("write temp training data");
 
-        let data = load_training_data(&[path.to_string_lossy().into_owned()], -1)
+        let mut rng = crfsuite_compliant_rs::rng::TrainerRng::default();
+        let data = load_training_data(&[path.to_string_lossy().into_owned()], -1, &mut rng)
             .expect("load training data");
         let _ = fs::remove_file(&path);
 

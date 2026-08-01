@@ -1,6 +1,7 @@
 use std::borrow::Cow;
 
 use crfsuite_compliant_rs::crf1d::encode::Crf1dEncoder;
+use crfsuite_compliant_rs::rng::TrainerRng;
 use crfsuite_compliant_rs::train;
 use crfsuite_compliant_rs::types::Instance;
 
@@ -24,6 +25,7 @@ pub struct TrainOnce<'a> {
 pub fn train_once(
     config: TrainOnce<'_>,
     log: &mut train::LogFn,
+    rng: &mut TrainerRng,
 ) -> Result<(), Box<dyn std::error::Error>> {
     let train_instances = training_instances(config.instances, config.holdout);
     let test_indices = holdout_indices(config.instances, config.holdout);
@@ -143,6 +145,7 @@ pub fn train_once(
                 },
                 log,
                 holdout,
+                rng,
             )
         }
         ALGO_AVERAGED_PERCEPTRON => {
@@ -171,6 +174,7 @@ pub fn train_once(
                 epsilon,
                 log,
                 holdout,
+                rng,
             )
         }
         ALGO_PASSIVE_AGGRESSIVE => {
@@ -207,6 +211,7 @@ pub fn train_once(
                 epsilon,
                 log,
                 holdout,
+                rng,
             )
         }
         ALGO_AROW => {
@@ -239,6 +244,7 @@ pub fn train_once(
                 epsilon,
                 log,
                 holdout,
+                rng,
             )
         }
         _ => return Err(format!("Unknown algorithm: {}", config.algorithm).into()),

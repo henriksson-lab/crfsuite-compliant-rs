@@ -1,10 +1,12 @@
 //! Dataset wrapper with permutation array for shuffling and train/test splits.
 
+use crate::rng::TrainerRng;
 use crate::types::Instance;
 
 pub struct Dataset<'a> {
     pub data: &'a [Instance],
     pub perm: Vec<usize>,
+    rng: TrainerRng,
 }
 
 impl<'a> Dataset<'a> {
@@ -16,7 +18,11 @@ impl<'a> Dataset<'a> {
             .filter(|(_, inst)| holdout < 0 || inst.group != holdout)
             .map(|(i, _)| i)
             .collect();
-        Dataset { data, perm }
+        Dataset {
+            data,
+            perm,
+            rng: TrainerRng::default(),
+        }
     }
 
     /// Create test set: all instances whose group == holdout.
@@ -27,7 +33,11 @@ impl<'a> Dataset<'a> {
             .filter(|(_, inst)| inst.group == holdout)
             .map(|(i, _)| i)
             .collect();
-        Dataset { data, perm }
+        Dataset {
+            data,
+            perm,
+            rng: TrainerRng::default(),
+        }
     }
 
     pub fn num_instances(&self) -> usize {
@@ -38,12 +48,8 @@ impl<'a> Dataset<'a> {
         &self.data[self.perm[i]]
     }
 
-    /// Fisher-Yates shuffle using libc rand() for C compatibility.
+    /// CRFsuite-style swap shuffle using a deterministic Rust RNG.
     pub fn shuffle(&mut self) {
-        let n = self.perm.len();
-        for i in 0..n {
-            let j = crate::rng::rand_int() % n;
-            self.perm.swap(i, j);
-        }
+        self.rng.shuffle(&mut self.perm);
     }
 }

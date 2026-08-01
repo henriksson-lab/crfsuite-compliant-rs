@@ -1,5 +1,7 @@
 //! Cross-validation: Rust model dump vs C crfsuite dump command.
 
+#![cfg(not(windows))]
+
 use crfsuite_compliant_rs::dump::dump_model;
 use crfsuite_compliant_rs::model::ModelReader;
 use std::path::PathBuf;

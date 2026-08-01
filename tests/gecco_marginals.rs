@@ -33,7 +33,10 @@ fn rust_bin() -> PathBuf {
     if let Some(bin) = option_env!("CARGO_BIN_EXE_crfsuite-compliant-rs") {
         return PathBuf::from(bin);
     }
-    project_root().join("target/debug/crfsuite-compliant-rs")
+    project_root().join(format!(
+        "target/debug/crfsuite-compliant-rs{}",
+        std::env::consts::EXE_SUFFIX
+    ))
 }
 
 fn test_data(name: &str) -> PathBuf {
@@ -361,6 +364,7 @@ fn gecco_library_marginals_window_mid() {
 
 // ── CLI cross-validation tests ─────────────────────────────────────────────
 
+#[cfg(not(windows))]
 macro_rules! skip_without_c {
     () => {
         let c = project_root().join("crfsuite/frontend/.libs/crfsuite");
@@ -388,6 +392,7 @@ fn run_cli(bin: &PathBuf, model: &str, iwa: &str, env: Option<(&str, PathBuf)>) 
 
 /// Verify Rust CLI and C CLI produce identical marginals on the GECCO model.
 #[test]
+#[cfg(not(windows))]
 fn gecco_cli_marginals_vs_c() {
     skip_without_c!();
 

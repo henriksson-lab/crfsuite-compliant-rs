@@ -1,6 +1,7 @@
 //! AROW (Adaptive Regularization of Weights) training.
 
 use crate::crf1d::encode::Crf1dEncoder;
+use crate::rng::TrainerRng;
 use crate::train::{HoldoutFn, LogFn};
 
 #[derive(Clone, Copy)]
@@ -20,6 +21,7 @@ pub fn train_arow(
     epsilon: f64,
     log: &mut LogFn,
     mut holdout: Option<&mut HoldoutFn<'_>>,
+    rng: &mut TrainerRng,
 ) -> Vec<f64> {
     let k = encoder.num_features;
     let n = instances.len();
@@ -41,10 +43,7 @@ pub fn train_arow(
     (log)(&format!("epsilon: {:.6}\n\n", epsilon));
 
     for epoch in 1..=max_iterations {
-        for i in 0..n {
-            let j = crate::rng::rand_int() % n;
-            order.swap(i, j);
-        }
+        rng.shuffle(&mut order);
 
         let mut sum_loss = 0.0f64;
 

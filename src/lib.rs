@@ -5,7 +5,7 @@ pub mod dump;
 pub mod model;
 pub mod model_writer;
 pub mod quark;
-mod rng;
+pub mod rng;
 pub mod train;
 pub mod types;
 pub mod vecmath;

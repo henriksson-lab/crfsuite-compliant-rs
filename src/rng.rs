@@ -1,13 +1,33 @@
-//! C-compatible RNG wrapper for trainer dataset shuffling.
+//! Deterministic Rust RNG wrapper for trainer dataset shuffling.
 
-use std::os::raw::c_int;
+use rand::{Rng, SeedableRng};
+use rand_chacha::ChaCha12Rng;
 
-unsafe extern "C" {
-    fn rand() -> c_int;
+pub const DEFAULT_SEED: u64 = 0;
+
+pub struct TrainerRng {
+    inner: ChaCha12Rng,
 }
 
-/// Returns a non-negative pseudo-random integer.
-#[inline]
-pub fn rand_int() -> usize {
-    unsafe { rand() as usize }
+impl TrainerRng {
+    pub fn seeded(seed: u64) -> Self {
+        Self {
+            inner: ChaCha12Rng::seed_from_u64(seed),
+        }
+    }
+
+    #[inline]
+    pub fn shuffle<T>(&mut self, values: &mut [T]) {
+        let n = values.len();
+        for i in 0..n {
+            let j = self.inner.gen_range(0..n);
+            values.swap(i, j);
+        }
+    }
+}
+
+impl Default for TrainerRng {
+    fn default() -> Self {
+        Self::seeded(DEFAULT_SEED)
+    }
 }

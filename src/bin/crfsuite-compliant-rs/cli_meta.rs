@@ -60,6 +60,7 @@ pub fn learn_help(program: &str) -> String {
             "                        for training\n",
             "  -x, --cross-validate  repeat holdout evaluations for #i in {{1, ..., N}} groups\n",
             "                        (N-fold cross validation)\n",
+            "      --seed=N         set the deterministic shuffle seed (DEFAULT='0')\n",
             "  -l, --log-to-file     write the training log to a file instead of to STDOUT;\n",
             "                        The filename is determined automatically by the training\n",
             "                        algorithm, parameters, and source files\n",
