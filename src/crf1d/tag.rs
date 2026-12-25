@@ -62,10 +62,8 @@ impl<'a> Crf1dTagger<'a> {
 
     fn set_state_scores(&mut self, inst: &Instance) {
         let l = self.num_labels;
-        let t_max = inst.num_items();
 
-        for t in 0..t_max {
-            let item = &inst.items[t];
+        for (t, item) in inst.items.iter().enumerate() {
             let state_start = t * l;
             for attr in &item.contents {
                 let aid = validate_attribute_id(attr.aid, self.model.num_attrs() as usize);

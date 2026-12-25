@@ -369,8 +369,7 @@ impl Crf1dEncoder {
     fn state_score_from_stored(&mut self, inst: &Instance) {
         let l = self.num_labels;
         let scale = self.scale;
-        for t in 0..inst.num_items() {
-            let item = &inst.items[t];
+        for (t, item) in inst.items.iter().enumerate() {
             let state_start = t * l;
             for attr in &item.contents {
                 let aid = validate_attribute_id(attr.aid, self.attr_refs.len());
@@ -386,8 +385,7 @@ impl Crf1dEncoder {
     /// Compute state scores from feature weights for an instance.
     fn state_score(&mut self, inst: &Instance, w: &[f64], scale: f64) {
         let l = self.num_labels;
-        for t in 0..inst.num_items() {
-            let item = &inst.items[t];
+        for (t, item) in inst.items.iter().enumerate() {
             let state_start = t * l;
             for attr in &item.contents {
                 let aid = validate_attribute_id(attr.aid, self.attr_refs.len());
@@ -403,8 +401,7 @@ impl Crf1dEncoder {
     fn state_score_training(&mut self, inst: &Instance, w: &[f64], scale: f64) {
         let l = self.num_labels;
         if scale == 1.0 {
-            for t in 0..inst.num_items() {
-                let item = &inst.items[t];
+            for (t, item) in inst.items.iter().enumerate() {
                 let state_start = t * l;
                 for attr in &item.contents {
                     let aid = attr.aid as usize;
@@ -419,8 +416,7 @@ impl Crf1dEncoder {
                 }
             }
         } else {
-            for t in 0..inst.num_items() {
-                let item = &inst.items[t];
+            for (t, item) in inst.items.iter().enumerate() {
                 let state_start = t * l;
                 for attr in &item.contents {
                     let aid = attr.aid as usize;
@@ -544,11 +540,9 @@ impl Crf1dEncoder {
     /// Accumulate model expectations into gradient array.
     fn model_expectation(&self, inst: &Instance, g: &mut [f64], weight: f64) {
         let l = self.num_labels;
-        let t_max = inst.num_items();
 
         // State feature expectations
-        for t in 0..t_max {
-            let item = &inst.items[t];
+        for (t, item) in inst.items.iter().enumerate() {
             let mexp_start = t * l;
             for attr in &item.contents {
                 let aid = validate_attribute_id(attr.aid, self.attr_refs.len());

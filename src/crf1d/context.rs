@@ -506,11 +506,11 @@ mod tests {
         ctx.set_num_items(t);
 
         // Set some state/trans scores
-        for i in 0..t * l {
-            ctx.state[i] = (i as f64) * 0.3 - 1.0;
+        for (i, score) in ctx.state.iter_mut().take(t * l).enumerate() {
+            *score = (i as f64) * 0.3 - 1.0;
         }
-        for i in 0..l * l {
-            ctx.trans[i] = (i as f64) * 0.2 - 0.5;
+        for (i, score) in ctx.trans.iter_mut().take(l * l).enumerate() {
+            *score = (i as f64) * 0.2 - 0.5;
         }
 
         ctx.exp_state();
@@ -538,11 +538,11 @@ mod tests {
         let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, l, t);
         ctx.set_num_items(t);
 
-        for i in 0..t * l {
-            ctx.state[i] = (i as f64) * 0.5 - 2.0;
+        for (i, score) in ctx.state.iter_mut().take(t * l).enumerate() {
+            *score = (i as f64) * 0.5 - 2.0;
         }
-        for i in 0..l * l {
-            ctx.trans[i] = (i as f64) * 0.3 - 1.0;
+        for (i, score) in ctx.trans.iter_mut().take(l * l).enumerate() {
+            *score = (i as f64) * 0.3 - 1.0;
         }
 
         let mut labels = vec![0i32; t];
