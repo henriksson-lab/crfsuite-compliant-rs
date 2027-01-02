@@ -22,7 +22,16 @@ pub fn train_arow(
     log: &mut LogFn,
     mut holdout: Option<&mut HoldoutFn<'_>>,
     rng: &mut TrainerRng,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, &'static str> {
+    use crate::train::nonnegative;
+    encoder.validate_training(instances)?;
+    if max_iterations <= 0
+        || variance <= 0.
+        || gamma <= 0.
+        || !nonnegative(&[epsilon, variance, gamma])
+    {
+        return Err("invalid arow training parameters");
+    }
     let k = encoder.num_features;
     let n = instances.len();
     let mut mean = vec![0.0f64; k];
@@ -50,13 +59,13 @@ pub fn train_arow(
         for &inst_idx in &order {
             let inst = &instances[inst_idx];
             if transitions_dirty {
-                encoder.set_transitions_from_weights(&mean, 1.0);
+                encoder.set_transitions_from_weights_validated(&mean, 1.0);
                 transitions_dirty = false;
             }
             encoder.set_training_instance_from_weights(inst, &mean, 1.0);
 
             let t_max = inst.num_items();
-            let sv = encoder.viterbi(&mut pred[..t_max]);
+            let sv = encoder.viterbi_validated(&mut pred[..t_max]);
             let d = pred[..t_max]
                 .iter()
                 .zip(inst.labels.iter())
@@ -64,7 +73,7 @@ pub fn train_arow(
                 .count();
 
             if d > 0 {
-                let sc = encoder.score(&inst.labels);
+                let sc = encoder.score_validated(&inst.labels);
                 let cost = (sv - sc) + d as f64;
 
                 // Compute delta = F(y) - F(y_pred), track active indices
@@ -142,5 +151,5 @@ pub fn train_arow(
 
     (log)("Total seconds required for training: 0.000\n\n");
 
-    mean
+    crate::train::finish(mean)
 }

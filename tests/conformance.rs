@@ -5,10 +5,10 @@
 //! timing lines) is intentionally ignored.
 //!
 //! Prerequisites:
-//!   cargo build -p crfsuite-cli
+//!   cargo build --features cli
 //!   (cd crfsuite && make)          # builds the C binary
 
-#![cfg(not(windows))]
+#![cfg(all(feature = "cli", not(windows)))]
 
 use std::io::Write;
 use std::path::PathBuf;
@@ -45,7 +45,13 @@ fn c_bin() -> PathBuf {
     project_root().join("crfsuite/frontend/.libs/crfsuite")
 }
 fn c_lib_path() -> PathBuf {
-    project_root().join("crfsuite/lib/crf/.libs")
+    PathBuf::from(
+        std::env::join_paths([
+            project_root().join("crfsuite/lib/crf/.libs"),
+            project_root().join("crfsuite/lib/cqdb/.libs"),
+        ])
+        .unwrap(),
+    )
 }
 fn test_data(name: &str) -> String {
     project_root()
@@ -61,7 +67,7 @@ fn run_rust(args: &[&str]) -> String {
     let bin = rust_bin();
     assert!(
         bin.exists(),
-        "Rust binary missing – run `cargo build -p crfsuite-cli`"
+        "Rust binary missing – run `cargo build --features cli`"
     );
     let o = Command::new(&bin)
         .args(args)
@@ -761,33 +767,23 @@ fn learn_error_messages_match_c() {
 }
 
 #[test]
-fn learn_empty_training_data_matches_c_lbfgs_error_log() {
-    skip_without_c!();
+fn learn_rejects_empty_training_data() {
     let tmp = tempfile::tempdir().unwrap();
     let input = tmp.path().join("empty.iwa");
     std::fs::write(&input, "").unwrap();
-
-    let c = run_c_raw(&["learn", input.to_str().unwrap()]);
-    let rs = run_rust_raw(&["learn", input.to_str().unwrap()]);
-    assert!(
-        c.status.success(),
-        "C empty training should exit successfully"
-    );
-    assert!(
-        rs.status.success(),
-        "Rust empty training should exit successfully"
-    );
-
-    let c_stdout = String::from_utf8(c.stdout).unwrap();
-    let rs_stdout = String::from_utf8(rs.stdout).unwrap();
-    assert!(
-        c_stdout.contains("L-BFGS terminated with error code (-1020)\n"),
-        "C empty training should log LBFGS invalid-N code"
-    );
-    assert!(
-        rs_stdout.contains("L-BFGS terminated with error code (-1020)\n"),
-        "Rust empty training should log LBFGS invalid-N code"
-    );
+    let args = ["learn", input.to_str().unwrap()];
+    if c_bin().exists() {
+        let c = run_c_raw(&args);
+        assert!(c.status.success());
+        assert!(String::from_utf8(c.stdout)
+            .unwrap()
+            .contains("L-BFGS terminated with error code (-1020)"));
+    }
+    let rs = run_rust_raw(&args);
+    assert!(!rs.status.success());
+    assert!(String::from_utf8(rs.stderr)
+        .unwrap()
+        .contains("empty training set"));
 }
 
 #[test]
@@ -1871,47 +1867,22 @@ fn learn_arow_fixed_core_log_matches_c() {
 }
 
 #[test]
-fn learn_without_files_ignores_stdin_like_c() {
-    skip_without_c!();
+fn learn_without_files_requires_explicit_stdin() {
     let tmp = tempfile::tempdir().unwrap();
-    let c_model = tmp.path().join("c_noinput.bin");
-    let rs_model = tmp.path().join("rs_noinput.bin");
-    let c_model = c_model.to_str().unwrap();
-    let rs_model = rs_model.to_str().unwrap();
-    let input = b"A\tx\n\n";
-
-    run_with_stdin(
-        &c_bin(),
-        &[
-            "learn",
-            "-a",
-            "lbfgs",
-            "-p",
-            "max_iterations=1",
-            "-m",
-            c_model,
-        ],
-        input,
-        Some(&c_lib_path()),
-    );
-    run_with_stdin(
-        &rust_bin(),
-        &[
-            "learn",
-            "-a",
-            "lbfgs",
-            "-p",
-            "max_iterations=1",
-            "-m",
-            rs_model,
-        ],
-        input,
-        None,
-    );
-
-    let c = run_c(&["dump", c_model]);
-    let rs = run_rust(&["dump", rs_model]);
-    assert_identical(&c, &rs, "learn without files ignores stdin");
+    let input = tmp.path().join("input");
+    let output = tmp.path().join("model");
+    std::fs::write(&input, b"A\tx\n\n").unwrap();
+    let rs = Command::new(rust_bin())
+        .args(["learn", "-m"])
+        .arg(&output)
+        .stdin(std::fs::File::open(input).unwrap())
+        .output()
+        .unwrap();
+    assert!(!rs.status.success());
+    assert!(String::from_utf8(rs.stderr)
+        .unwrap()
+        .contains("empty training set"));
+    assert!(!output.exists());
 }
 
 #[test]
@@ -2764,4 +2735,30 @@ fn unseen_ap() {
 #[test]
 fn unseen_pa() {
     tag_unseen_identical("passive-aggressive");
+}
+
+#[test]
+fn invalid_training_parameters_leave_the_previous_model_intact() {
+    let dir = tempfile::tempdir().unwrap();
+    let input = dir.path().join("input.iwa");
+    let model = dir.path().join("model");
+    std::fs::write(&input, "A\tx\nB\ty\n\n").unwrap();
+    std::fs::write(&model, "previous").unwrap();
+    for (algorithm, parameter) in [
+        ("lbfgs", "num_memories=0"),
+        ("lbfgs", "c1=nan"),
+        ("arow", "gamma=0"),
+        ("ap", "max_iterations=-1"),
+        ("pa", "type=3"),
+        ("l2sgd", "calibration.rate=1"),
+    ] {
+        let result = Command::new(rust_bin())
+            .args(["learn", "-a", algorithm, "-p", parameter, "-m"])
+            .arg(&model)
+            .arg(&input)
+            .output()
+            .unwrap();
+        assert!(!result.status.success(), "{algorithm} accepted {parameter}");
+        assert_eq!(std::fs::read(&model).unwrap(), b"previous");
+    }
 }

@@ -19,6 +19,19 @@ pub fn noop_logger() -> LogFn {
 /// Logger that prints to stdout.
 pub fn stdout_logger() -> LogFn {
     Box::new(|msg| {
-        print!("{}", msg);
+        use std::io::Write;
+        let _ = std::io::stdout().lock().write_all(msg.as_bytes());
     })
+}
+
+fn nonnegative(values: &[f64]) -> bool {
+    values.iter().all(|v| v.is_finite() && *v >= 0.0)
+}
+
+fn finish(weights: Vec<f64>) -> Result<Vec<f64>, &'static str> {
+    if weights.iter().all(|w| w.is_finite()) {
+        Ok(weights)
+    } else {
+        Err("non-finite trained weights")
+    }
 }

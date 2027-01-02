@@ -20,9 +20,12 @@ pub fn vecset(x: &mut [f64], a: f64) {
     }
 }
 
+/// Copy the common prefix and return the number of elements copied.
 #[inline]
-pub fn veccopy(dst: &mut [f64], src: &[f64]) {
-    dst[..src.len()].copy_from_slice(src);
+pub fn veccopy(dst: &mut [f64], src: &[f64]) -> usize {
+    let count = src.len().min(dst.len());
+    dst[..count].copy_from_slice(&src[..count]);
+    count
 }
 
 #[inline]
@@ -175,6 +178,13 @@ pub fn vecexp(values: &mut [f64]) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn short_copy_reports_length() {
+        let mut dst = [0.0, 0.0];
+        assert_eq!(veccopy(&mut dst, &[1., 2., 3.]), 2);
+        assert_eq!(dst, [1., 2.]);
+    }
 
     #[test]
     fn test_veczero() {

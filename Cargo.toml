@@ -1,13 +1,13 @@
 [package]
 name = "crfsuite-compliant-rs"
-version = "0.4.2"
+version = "0.5.0"
 edition = "2021"
 description = "Pure Rust implementation of CRFsuite (Conditional Random Fields) for labeling sequential data"
 license = "BSD-3-Clause"
 repository = "https://github.com/henriksson-lab/crfsuite-compliant-rs"
 keywords = ["crf", "machine-learning", "nlp", "sequence-labeling"]
 categories = ["science", "text-processing", "algorithms"]
-rust-version = "1.79"
+rust-version = "1.85"
 include = [
     "/src/**/*",
     "/tests/**/*",
@@ -22,6 +22,8 @@ include = [
     "/Cargo.toml",
     "/LICENSE.md",
     "/README.md",
+    "/UPSTREAM_BUGS.md",
+    "/DEVIATIONS.md",
 ]
 
 [lib]
@@ -35,7 +37,7 @@ required-features = ["cli"]
 
 [features]
 default = ["cli"]
-cli = ["clap"]
+cli = ["dep:tempfile", "dep:same-file"]
 sse-exp = []
 tracehash = ["dep:tracehash"]
 
@@ -44,7 +46,8 @@ tempfile = "3"
 
 [dependencies]
 liblbfgs-compliant-rs = "0.1"
-clap = { version = "4.6", features = ["derive"], optional = true }
+tempfile = { version = "3", optional = true }
+same-file = { version = "1", optional = true }
 rand = { version = "0.8", default-features = false, features = ["std"] }
 rand_chacha = { version = "0.3", default-features = false }
 tracehash = { package = "tracehash-rs", version = "0.2", default-features = false, optional = true }

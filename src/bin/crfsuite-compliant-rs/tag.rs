@@ -24,17 +24,17 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
 
     let model_data = std::fs::read(&args.model_path).unwrap_or_else(|_| std::process::exit(3));
     let model = ModelReader::open(&model_data).unwrap_or_else(|| std::process::exit(3));
-    let mut tagger = Crf1dTagger::new(&model);
+    let mut tagger = Crf1dTagger::new(&model)?;
 
     let num_labels = model.num_labels() as i32;
 
-    let mut eval_correct = vec![0i32; num_labels as usize];
-    let mut eval_model = vec![0i32; num_labels as usize];
-    let mut eval_obs = vec![0i32; num_labels as usize];
-    let mut item_correct = 0i32;
-    let mut item_total = 0i32;
-    let mut inst_correct_count = 0i32;
-    let mut inst_total = 0i32;
+    let mut eval_correct = vec![0u64; num_labels as usize];
+    let mut eval_model = vec![0u64; num_labels as usize];
+    let mut eval_obs = vec![0u64; num_labels as usize];
+    let mut item_correct = 0u64;
+    let mut item_total = 0u64;
+    let mut inst_correct_count = 0u64;
+    let mut inst_total = 0u64;
 
     let input: Box<dyn BufRead> = match &args.input_file {
         Some(path) if path == "-" => Box::new(BufReader::new(io::stdin())),
@@ -48,7 +48,7 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
     };
 
     let start = Instant::now();
-    let mut num_instances = 0i32;
+    let mut num_instances = 0u64;
 
     let mut iwa = IwaReader::new(input);
     let mut inst = Instance::new();
@@ -61,7 +61,7 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
     let mut is_first_field = true;
 
     loop {
-        let token = iwa.read();
+        let token = iwa.read()?;
         match token.token_type {
             TokenType::Boi => {
                 current_label = -1;
@@ -96,12 +96,12 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
                     let n = inst.num_items();
                     num_instances += 1;
 
-                    tagger.set(&inst);
-                    let score = tagger.viterbi_into(&mut output_labels);
+                    tagger.set(&inst)?;
+                    let score = tagger.viterbi_into(&mut output_labels)?;
 
                     if !args.quiet {
                         if args.probability {
-                            let lognorm = tagger.lognorm();
+                            let lognorm = tagger.lognorm()?;
                             writeln!(fpo, "@score\t{:.6}\t{:.6}", score, lognorm)?;
                             writeln!(fpo, "@probability\t{:.6}", (score - lognorm).exp())?;
                         }
@@ -116,13 +116,13 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
                             write!(fpo, "{}", pred_label)?;
 
                             if args.marginal {
-                                let prob = tagger.marginal_point(output_labels[t], t as i32);
+                                let prob = tagger.marginal_point(output_labels[t], t as i32)?;
                                 write!(fpo, ":{:.6}", prob)?;
                             }
 
                             if args.marginal_all {
                                 for l in 0..num_labels {
-                                    let prob = tagger.marginal_point(l, t as i32);
+                                    let prob = tagger.marginal_point(l, t as i32)?;
                                     let lname = model.to_label(l).unwrap_or("?");
                                     write!(fpo, "\t{}:{:.6}", lname, prob)?;
                                 }
@@ -256,5 +256,6 @@ pub fn run_tag(args: TagArgs) -> Result<(), Box<dyn std::error::Error>> {
         )?;
     }
 
+    fpo.flush()?;
     Ok(())
 }

@@ -12,7 +12,12 @@ pub fn train_averaged_perceptron(
     log: &mut LogFn,
     mut holdout: Option<&mut HoldoutFn<'_>>,
     rng: &mut TrainerRng,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, &'static str> {
+    use crate::train::nonnegative;
+    encoder.validate_training(instances)?;
+    if max_iterations <= 0 || !nonnegative(&[epsilon]) {
+        return Err("invalid averaged_perceptron training parameters");
+    }
     let k = encoder.num_features;
     let n = instances.len();
     let mut w = vec![0.0f64; k];
@@ -37,13 +42,13 @@ pub fn train_averaged_perceptron(
         for &inst_idx in &order {
             let inst = &instances[inst_idx];
             if transitions_dirty {
-                encoder.set_transitions_from_weights(&w, 1.0);
+                encoder.set_transitions_from_weights_validated(&w, 1.0);
                 transitions_dirty = false;
             }
             encoder.set_training_instance_from_weights(inst, &w, 1.0);
 
             let t_max = inst.num_items();
-            encoder.viterbi(&mut pred[..t_max]);
+            encoder.viterbi_validated(&mut pred[..t_max]);
 
             if pred[..t_max] != inst.labels[..] {
                 let d = pred[..t_max]
@@ -100,7 +105,7 @@ pub fn train_averaged_perceptron(
         if let Some(eval) = holdout.as_deref_mut() {
             let wa = holdout_weights
                 .as_deref()
-                .expect("holdout weights are allocated when holdout is present");
+                .ok_or("missing holdout weights")?;
             eval(encoder, wa, log);
             transitions_dirty = true;
         }
@@ -120,5 +125,5 @@ pub fn train_averaged_perceptron(
         ws[i] = w[i] - inv_c * ws[i];
     }
 
-    ws
+    crate::train::finish(ws)
 }

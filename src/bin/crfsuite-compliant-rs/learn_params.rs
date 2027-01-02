@@ -38,9 +38,17 @@ pub fn validate_params(
     algorithm: &str,
     params: &[(String, String)],
 ) -> Result<(), Box<dyn std::error::Error>> {
-    for (name, _) in params {
-        if !is_known_param(algorithm, name) {
+    for (name, value) in params {
+        let Some(spec) = find_param_spec(algorithm, name) else {
             return Err(format!("paraneter not found: {}", name).into());
+        };
+        let valid = match spec.ty {
+            ParamType::Float => atof(value).is_finite(),
+            ParamType::Int => true,
+            ParamType::String => true,
+        };
+        if !valid {
+            return Err(format!("invalid parameter {name}={value}").into());
         }
     }
     Ok(())
@@ -331,10 +339,6 @@ fn algorithm_param_specs(algorithm: &str) -> &'static [ParamSpec] {
         ALGO_AROW => AROW_PARAM_SPECS,
         _ => &[],
     }
-}
-
-fn is_known_param(algorithm: &str, name: &str) -> bool {
-    find_param_spec(algorithm, name).is_some()
 }
 
 fn find_param_spec(algorithm: &str, name: &str) -> Option<&'static ParamSpec> {

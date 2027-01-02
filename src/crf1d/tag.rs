@@ -15,157 +15,282 @@ pub struct Crf1dTagger<'a> {
     ctx: Crf1dContext,
     num_labels: usize,
     level: i32,
+    wide_transitions: bool,
+    log_domain: bool,
 }
 
-#[inline]
-fn validate_attribute_id(aid: i32, num_attrs: usize) -> i32 {
-    assert!(
-        aid >= 0,
-        "invalid CRF attribute id {aid}: ids must be non-negative"
-    );
-    assert!(
-        (aid as usize) < num_attrs,
-        "invalid CRF attribute id {aid}: model has {num_attrs} attributes"
-    );
-    aid
+/// Errors returned by the public tagging interface.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TagError {
+    InvalidModel,
+    InvalidFeature,
+    EmptyInstance,
+    NotSet,
+    InvalidPath,
+    InvalidPosition,
+    InvalidScore,
+    SizeOverflow,
+}
+
+impl std::fmt::Display for TagError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::InvalidModel => "Invalid CRF model or feature reference",
+            Self::InvalidFeature => "Attribute id outside the model dictionary or non-finite value",
+            Self::EmptyInstance => "Tagging requires at least one item",
+            Self::NotSet => "Set a valid instance before inference",
+            Self::InvalidPath => "Invalid CRF path, range or label",
+            Self::InvalidPosition => "Label or position outside the current CRF lattice",
+            Self::InvalidScore => "Non-finite CRF score or probability",
+            Self::SizeOverflow => "CRF dimensions exceed addressable memory",
+        })
+    }
+}
+impl std::error::Error for TagError {}
+
+fn finite(value: f64) -> Result<f64, TagError> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err(TagError::InvalidScore)
+    }
+}
+
+fn check_matrix(rows: usize, cols: usize) -> Result<(), TagError> {
+    super::context::matrix_fits(rows, cols)
+        .then_some(())
+        .ok_or(TagError::SizeOverflow)
 }
 
 impl<'a> Crf1dTagger<'a> {
-    pub fn new(model: &'a ModelReader<'a>) -> Self {
+    /// Build a tagger, rejecting empty label dictionaries or invalid transitions.
+    pub fn new(model: &'a ModelReader<'a>) -> Result<Self, TagError> {
         let num_labels = model.num_labels() as usize;
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, num_labels, 0);
-
-        // Set transition scores from model
-        ctx.set_num_items(0);
-        Self::set_transition_scores(&mut ctx, model, num_labels);
-        ctx.exp_transition();
-
-        Crf1dTagger {
+        if num_labels == 0 {
+            return Err(TagError::InvalidModel);
+        }
+        check_matrix(num_labels, num_labels)?;
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI | CTXF_MARGINALS, num_labels, 0);
+        let mut wide_transitions = false;
+        for i in 0..num_labels {
+            for fid in model
+                .checked_labelref(i as i32)
+                .ok_or(TagError::InvalidModel)?
+            {
+                let f = model.get_feature(fid).ok_or(TagError::InvalidModel)?;
+                if f.ftype != 1
+                    || f.src as usize != i
+                    || f.dst as usize >= num_labels
+                    || !f.weight.is_finite()
+                {
+                    return Err(TagError::InvalidModel);
+                }
+                wide_transitions |= f.weight.abs() > 100.;
+                ctx.trans[i * num_labels + f.dst as usize] = f.weight;
+            }
+        }
+        if !wide_transitions {
+            ctx.exp_transition_validated();
+        }
+        Ok(Self {
             model,
             ctx,
             num_labels,
             level: LEVEL_NONE,
-        }
+            wide_transitions,
+            log_domain: false,
+        })
     }
 
-    fn set_transition_scores(ctx: &mut Crf1dContext, model: &ModelReader, num_labels: usize) {
-        for i in 0..num_labels {
-            let refs = model.get_labelref(i as i32);
-            let trans_start = i * num_labels;
-            for fid in refs {
-                if let Some(f) = model.get_feature(fid) {
-                    ctx.trans[trans_start + f.dst as usize] = f.weight;
-                }
+    fn ensure_probabilities(&mut self) -> Result<(), TagError> {
+        self.require_set()?;
+        if self.level == LEVEL_SET {
+            if self.log_domain {
+                self.log_forward_backward()?;
+            } else {
+                self.ctx.exp_state_validated();
+                self.ctx.alpha_score_validated();
+                self.ctx.beta_score_validated();
             }
+            self.level = LEVEL_ALPHABETA;
+        }
+        Ok(())
+    }
+
+    fn require_set(&self) -> Result<(), TagError> {
+        if self.level == LEVEL_NONE {
+            Err(TagError::NotSet)
+        } else {
+            Ok(())
         }
     }
 
-    fn set_state_scores(&mut self, inst: &Instance) {
-        let l = self.num_labels;
-
-        for (t, item) in inst.items.iter().enumerate() {
-            let state_start = t * l;
-            for attr in &item.contents {
-                let aid = validate_attribute_id(attr.aid, self.model.num_attrs() as usize);
-                let refs = self.model.get_attrref(aid);
-                let value = attr.value;
-                for fid in refs {
-                    if let Some(f) = self.model.get_feature(fid) {
-                        self.ctx.state[state_start + f.dst as usize] += f.weight * value;
-                    }
-                }
-            }
-        }
-    }
-
-    fn ensure_level(&mut self, level: i32) {
-        self.require_set_non_empty("inference");
-        if level <= LEVEL_ALPHABETA && self.level < LEVEL_ALPHABETA {
-            self.ctx.exp_state();
-            self.ctx.alpha_score();
-            self.ctx.beta_score();
-        }
-        self.level = level;
-    }
-
-    fn require_set_non_empty(&self, operation: &str) {
-        assert!(
-            self.level != LEVEL_NONE && self.ctx.num_items > 0,
-            "{operation} requires a non-empty instance; zero-length CRF1d sequences are undefined in the C context"
-        );
-    }
-
-    /// Set an instance on the tagger. Must be called before viterbi/score/etc.
-    pub fn set(&mut self, inst: &Instance) {
+    /// Set an instance. A failed operation clears the previous inference state.
+    pub fn set(&mut self, inst: &Instance) -> Result<(), TagError> {
+        self.level = LEVEL_NONE;
         let t = inst.num_items();
-        assert!(
-            t > 0,
-            "set requires at least one item; zero-length CRF1d sequences are undefined in the C context"
-        );
-        self.ctx.set_num_items(t);
+        if t == 0 {
+            return Err(TagError::EmptyInstance);
+        }
+        let l = self.num_labels;
+        check_matrix(t, l)?;
+        self.ctx.set_num_items_validated(t);
         self.ctx.reset(RF_STATE);
-        self.set_state_scores(inst);
+        self.log_domain = self.wide_transitions;
+        for (i, item) in inst.items.iter().enumerate() {
+            for attr in &item.contents {
+                if attr.aid < 0
+                    || attr.aid as u32 >= self.model.num_attrs()
+                    || !attr.value.is_finite()
+                {
+                    return Err(TagError::InvalidFeature);
+                }
+                for fid in self
+                    .model
+                    .checked_attrref(attr.aid)
+                    .ok_or(TagError::InvalidModel)?
+                {
+                    let f = self.model.get_feature(fid).ok_or(TagError::InvalidModel)?;
+                    if f.ftype != 0 || f.src != attr.aid as u32 || f.dst as usize >= l {
+                        return Err(TagError::InvalidModel);
+                    }
+                    let v = &mut self.ctx.state[i * l + f.dst as usize];
+                    *v = finite(*v + f.weight * attr.value)?;
+                    self.log_domain |= v.abs() > 100.;
+                }
+            }
+        }
         self.level = LEVEL_SET;
+        Ok(())
     }
 
-    /// Set an instance after sorting each item's attributes by id.
-    ///
-    /// CRFsuite's scoring is a floating-point accumulation over item
-    /// attributes, so callers that build `Item::contents` from unordered
-    /// containers can otherwise get last-bit drift. This leaves `set()`
-    /// unchanged for CLI/C conformance paths that must preserve input order.
-    pub fn set_canonical(&mut self, inst: &Instance) {
-        let mut canonical = inst.clone();
-        for item in &mut canonical.items {
+    /// Sort attributes by ID for reproducible accumulation from unordered inputs.
+    pub fn set_canonical(&mut self, inst: &Instance) -> Result<(), TagError> {
+        let mut sorted = inst.clone();
+        for item in &mut sorted.items {
             item.contents.sort_by_key(|attr| attr.aid);
         }
-        self.set(&canonical);
+        self.set(&sorted)
     }
 
-    /// Run Viterbi decoding. Returns (labels, score).
-    pub fn viterbi(&mut self) -> (Vec<i32>, f64) {
-        self.require_set_non_empty("viterbi");
-        let n = self.ctx.num_items;
-        let mut labels = vec![0i32; n];
-        let score = self.ctx.viterbi(&mut labels);
-        (labels, score)
+    pub fn viterbi(&mut self) -> Result<(Vec<i32>, f64), TagError> {
+        let mut labels = Vec::new();
+        let score = self.viterbi_into(&mut labels)?;
+        Ok((labels, score))
     }
 
-    /// Run Viterbi decoding into a caller-owned label buffer.
-    pub fn viterbi_into(&mut self, labels: &mut Vec<i32>) -> f64 {
-        self.require_set_non_empty("viterbi");
+    pub fn viterbi_into(&mut self, labels: &mut Vec<i32>) -> Result<f64, TagError> {
+        self.require_set()?;
         labels.resize(self.ctx.num_items, 0);
-        self.ctx.viterbi(labels)
+        finite(self.ctx.viterbi_validated(labels))
     }
 
-    /// Compute score of a label path.
-    pub fn score(&self, path: &[i32]) -> f64 {
-        self.require_set_non_empty("score");
-        self.ctx.score(path)
+    fn validate_path(&self, path: &[i32], begin: usize, end: usize) -> Result<(), TagError> {
+        self.require_set()?;
+        if begin >= end
+            || end > self.ctx.num_items
+            || path.len() < end
+            || path[begin..end]
+                .iter()
+                .any(|&v| v as usize >= self.num_labels)
+        {
+            return Err(TagError::InvalidPath);
+        }
+        Ok(())
     }
 
-    /// Get log of the partition function. Requires alpha computation.
-    pub fn lognorm(&mut self) -> f64 {
-        self.ensure_level(LEVEL_ALPHABETA);
-        self.ctx.lognorm()
+    pub fn score(&self, path: &[i32]) -> Result<f64, TagError> {
+        self.validate_path(path, 0, self.ctx.num_items)?;
+        finite(self.ctx.score_validated(path))
     }
 
-    /// Get marginal probability P(y_t = l | x). Requires alpha+beta.
-    pub fn marginal_point(&mut self, label: i32, t: i32) -> f64 {
-        self.require_set_non_empty("marginal_point");
-        self.ensure_level(LEVEL_ALPHABETA);
-        self.ctx.marginal_point(label as usize, t as usize)
+    pub fn lognorm(&mut self) -> Result<f64, TagError> {
+        self.ensure_probabilities()?;
+        finite(self.ctx.lognorm())
     }
 
-    /// Get marginal probability of a partial path. Requires alpha+beta.
-    pub fn marginal_path(&mut self, path: &[i32], begin: i32, end: i32) -> f64 {
-        self.require_set_non_empty("marginal_path");
-        self.ensure_level(LEVEL_ALPHABETA);
-        self.ctx.marginal_path(path, begin as usize, end as usize)
+    pub fn marginal_point(&mut self, label: i32, t: i32) -> Result<f64, TagError> {
+        self.require_set()?;
+        if label as usize >= self.num_labels || t as usize >= self.ctx.num_items {
+            return Err(TagError::InvalidPosition);
+        }
+        self.ensure_probabilities()?;
+        if self.log_domain {
+            let i = t as usize * self.num_labels + label as usize;
+            return finite(
+                (self.ctx.alpha_score[i] + self.ctx.beta_score[i] - self.ctx.log_norm).exp(),
+            );
+        }
+        finite(
+            self.ctx
+                .marginal_point_validated(label as usize, t as usize),
+        )
+    }
+
+    /// Probability of labels in the half-open interval [begin,end) of a path.
+    pub fn marginal_path(&mut self, path: &[i32], begin: i32, end: i32) -> Result<f64, TagError> {
+        let (begin, end) = (begin as usize, end as usize);
+        self.validate_path(path, begin, end)?;
+        self.ensure_probabilities()?;
+        if self.log_domain {
+            let l = self.num_labels;
+            let mut s = self.ctx.alpha_score[begin * l + path[begin] as usize];
+            for i in begin + 1..end {
+                let j = path[i] as usize;
+                s += self.ctx.trans[path[i - 1] as usize * l + j] + self.ctx.state[i * l + j];
+            }
+            return finite(
+                (s + self.ctx.beta_score[(end - 1) * l + path[end - 1] as usize]
+                    - self.ctx.log_norm)
+                    .exp(),
+            );
+        }
+        finite(self.ctx.marginal_path_validated(path, begin, end))
     }
 
     pub fn num_items(&self) -> usize {
-        self.ctx.num_items
+        if self.level == LEVEL_NONE {
+            0
+        } else {
+            self.ctx.num_items
+        }
+    }
+
+    // Large finite logits can overflow or underflow before scaling. Use a
+    // stable log-sum-exp recurrence only for those instances.
+    fn log_forward_backward(&mut self) -> Result<(), TagError> {
+        let c = &mut self.ctx;
+        let l = self.num_labels;
+        let sum = |a: f64, b: f64| a.max(b) + (-(a - b).abs()).exp().ln_1p();
+        c.alpha_score[..l].copy_from_slice(&c.state[..l]);
+        for t in 1..c.num_items {
+            let k = t * l;
+            for j in 0..l {
+                let z = (0..l)
+                    .map(|i| c.alpha_score[k - l + i] + c.trans[i * l + j])
+                    .fold(f64::NEG_INFINITY, sum);
+                c.alpha_score[k + j] = finite(z + c.state[k + j])?;
+            }
+        }
+        let last = (c.num_items - 1) * l;
+        c.log_norm = finite(
+            c.alpha_score[last..last + l]
+                .iter()
+                .copied()
+                .fold(f64::NEG_INFINITY, sum),
+        )?;
+        c.beta_score[last..last + l].fill(0.);
+        for t in (0..c.num_items - 1).rev() {
+            let k = t * l;
+            for i in 0..l {
+                c.beta_score[k + i] = finite(
+                    (0..l)
+                        .map(|j| c.trans[i * l + j] + c.state[k + l + j] + c.beta_score[k + l + j])
+                        .fold(f64::NEG_INFINITY, sum),
+                )?;
+            }
+        }
+        Ok(())
     }
 }
 
@@ -185,6 +310,7 @@ mod tests {
             &[FeatureRefs::default(), FeatureRefs::default()],
             &[],
         )
+        .unwrap()
     }
 
     fn tiny_model_bytes() -> Vec<u8> {
@@ -201,6 +327,7 @@ mod tests {
             &[FeatureRefs::default()],
             &[FeatureRefs { fids: vec![0] }],
         )
+        .unwrap()
     }
 
     fn instance_with_attribute(aid: i32) -> Instance {
@@ -215,42 +342,73 @@ mod tests {
     }
 
     #[test]
-    #[should_panic(expected = "set requires at least one item")]
+    fn viterbi_preserves_cached_marginals() {
+        let bytes = empty_feature_model();
+        let model = ModelReader::open(&bytes).unwrap();
+        let mut tagger = Crf1dTagger::new(&model).unwrap();
+        let mut instance = instance_with_attribute(0);
+        instance.items[0].contents.clear();
+        instance.items.push(instance.items[0].clone());
+        instance.labels.push(0);
+        tagger.set(&instance).unwrap();
+        assert_eq!(tagger.marginal_point(0, 0).unwrap(), 0.5);
+        assert_eq!(tagger.viterbi().unwrap().0, [0, 0]);
+        assert_eq!(tagger.marginal_point(0, 0).unwrap(), 0.5);
+        assert_eq!(tagger.marginal_point(1, 1).unwrap(), 0.5);
+    }
+
+    #[test]
     fn set_rejects_zero_length_instance() {
         let bytes = empty_feature_model();
         let model = ModelReader::open(&bytes).expect("model should open");
-        let mut tagger = Crf1dTagger::new(&model);
+        let mut tagger = Crf1dTagger::new(&model).unwrap();
 
-        tagger.set(&Instance::default());
+        assert!(tagger.set(&Instance::default()).is_err());
     }
 
     #[test]
-    #[should_panic(expected = "viterbi requires a non-empty instance")]
     fn viterbi_rejects_unset_tagger() {
         let bytes = empty_feature_model();
         let model = ModelReader::open(&bytes).expect("model should open");
-        let mut tagger = Crf1dTagger::new(&model);
+        let mut tagger = Crf1dTagger::new(&model).unwrap();
 
-        tagger.viterbi();
+        assert!(tagger.viterbi().is_err());
     }
 
     #[test]
-    #[should_panic(expected = "ids must be non-negative")]
     fn set_rejects_negative_attribute_id() {
         let bytes = tiny_model_bytes();
         let model = ModelReader::open(&bytes).unwrap();
-        let mut tagger = Crf1dTagger::new(&model);
+        let mut tagger = Crf1dTagger::new(&model).unwrap();
 
-        tagger.set(&instance_with_attribute(-1));
+        assert!(tagger.set(&instance_with_attribute(-1)).is_err());
     }
 
     #[test]
-    #[should_panic(expected = "model has 1 attributes")]
     fn set_rejects_out_of_range_attribute_id() {
         let bytes = tiny_model_bytes();
         let model = ModelReader::open(&bytes).unwrap();
-        let mut tagger = Crf1dTagger::new(&model);
+        let mut tagger = Crf1dTagger::new(&model).unwrap();
 
-        tagger.set(&instance_with_attribute(1));
+        assert!(tagger.set(&instance_with_attribute(1)).is_err());
+    }
+
+    #[test]
+    fn rejects_bad_ranges_and_handles_wide_scores() {
+        let bytes = tiny_model_bytes();
+        let model = ModelReader::open(&bytes).unwrap();
+        let mut tagger = Crf1dTagger::new(&model).unwrap();
+        let mut inst = instance_with_attribute(0);
+        inst.items.push(inst.items[0].clone());
+        for x in [1000., -1000.] {
+            inst.items[0].contents[0].value = x;
+            tagger.set(&inst).unwrap();
+            assert_eq!(tagger.lognorm().unwrap(), x + 1.);
+            assert_eq!(tagger.marginal_point(0, 0).unwrap(), 1.);
+            assert_eq!(tagger.marginal_path(&[0, 0], 0, 2).unwrap(), 1.);
+            assert!(tagger.marginal_point(-1, 0).is_err());
+            assert!(tagger.marginal_path(&[0], 0, 2).is_err());
+            assert!(tagger.score(&[1, 0]).is_err());
+        }
     }
 }

@@ -41,9 +41,14 @@ pub fn dump_model(model: &ModelReader, out: &mut impl Write) -> std::io::Result<
     // Transitions
     writeln!(out, "TRANSITIONS = {{")?;
     for i in 0..model.num_labels() {
-        let refs = model.get_labelref(i as i32);
+        let refs = model
+            .checked_labelref(i as i32)
+            .ok_or_else(|| std::io::Error::other("Invalid CRF label references"))?;
         for fid in refs {
-            if let Some(f) = model.get_feature(fid) {
+            {
+                let f = model
+                    .get_feature(fid)
+                    .ok_or_else(|| std::io::Error::other("Invalid CRF feature ID"))?;
                 let from = model.to_label(f.src as i32).unwrap_or("?");
                 let to = model.to_label(f.dst as i32).unwrap_or("?");
                 writeln!(out, "  ({}) {} --> {}: {:.6}", f.ftype, from, to, f.weight)?;
@@ -56,9 +61,14 @@ pub fn dump_model(model: &ModelReader, out: &mut impl Write) -> std::io::Result<
     // State features
     writeln!(out, "STATE_FEATURES = {{")?;
     for i in 0..model.num_attrs() {
-        let refs = model.get_attrref(i as i32);
+        let refs = model
+            .checked_attrref(i as i32)
+            .ok_or_else(|| std::io::Error::other("Invalid CRF attribute references"))?;
         for fid in refs {
-            if let Some(f) = model.get_feature(fid) {
+            {
+                let f = model
+                    .get_feature(fid)
+                    .ok_or_else(|| std::io::Error::other("Invalid CRF feature ID"))?;
                 let attr = model.to_attr(f.src as i32).unwrap_or("?");
                 let to = model.to_label(f.dst as i32).unwrap_or("?");
                 writeln!(out, "  ({}) {} --> {}: {:.6}", f.ftype, attr, to, f.weight)?;

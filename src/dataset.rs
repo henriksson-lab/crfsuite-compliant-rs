@@ -44,8 +44,8 @@ impl<'a> Dataset<'a> {
         self.perm.len()
     }
 
-    pub fn get(&self, i: usize) -> &Instance {
-        &self.data[self.perm[i]]
+    pub fn get(&self, i: usize) -> Option<&Instance> {
+        self.data.get(*self.perm.get(i)?)
     }
 
     /// CRFsuite-style swap shuffle using a deterministic Rust RNG.

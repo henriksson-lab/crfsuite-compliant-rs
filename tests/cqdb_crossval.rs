@@ -145,7 +145,7 @@ fn test_cqdb_writer_matches_c_label_cqdb() {
     let mut writer = CqdbWriter::new(0);
     for id in 0..num as i32 {
         let s = reader.to_string(id).unwrap();
-        writer.put(s, id);
+        writer.put(s, id).unwrap();
     }
     let rust_cqdb = writer.close();
 
@@ -171,7 +171,7 @@ fn test_cqdb_writer_matches_c_attr_cqdb() {
     let mut writer = CqdbWriter::new(0);
     for id in 0..num as i32 {
         let s = reader.to_string(id).unwrap();
-        writer.put(s, id);
+        writer.put(s, id).unwrap();
     }
     let rust_cqdb = writer.close();
 

@@ -15,7 +15,9 @@ fn read_u32(buf: &[u8], off: usize) -> u32 {
 }
 
 fn read_u32_checked(buf: &[u8], off: usize) -> Option<u32> {
-    Some(u32::from_le_bytes(buf.get(off..off + 4)?.try_into().ok()?))
+    Some(u32::from_le_bytes(
+        buf.get(off..off.checked_add(4)?)?.try_into().ok()?,
+    ))
 }
 
 fn read_f64(buf: &[u8], off: usize) -> f64 {
@@ -36,7 +38,12 @@ const CHUNK_HEADER_SIZE: usize = 12; // chunk_id(4) + size(4) + num(4)
 const FEATURE_SIZE: usize = 20; // type(4) + src(4) + dst(4) + weight(8)
 
 fn valid_chunk_header(buf: &[u8], off: usize, id: &[u8; 4]) -> bool {
-    buf.get(off..off + 4) == Some(id.as_slice()) && off + CHUNK_HEADER_SIZE <= buf.len()
+    let Some(header) = buf.get(off..) else {
+        return false;
+    };
+    header.len() >= CHUNK_HEADER_SIZE
+        && header.starts_with(id)
+        && (CHUNK_HEADER_SIZE..=header.len()).contains(&(read_u32(header, 4) as usize))
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -115,8 +122,11 @@ impl<'a> ModelReader<'a> {
             return None;
         }
 
-        let _size = read_u32_checked(buffer, 4)?;
-        let _version = read_u32_checked(buffer, 12)?;
+        let size = read_u32_checked(buffer, 4)? as usize;
+        let buffer = buffer.get(..size)?;
+        if read_u32_checked(buffer, 12)? != 100 {
+            return None;
+        }
         let num_labels = read_u32_checked(buffer, 20)?;
         let num_attrs = read_u32_checked(buffer, 24)?;
         let off_features = read_u32_checked(buffer, 28)?;
@@ -139,13 +149,29 @@ impl<'a> ModelReader<'a> {
 
         let feature_bytes =
             CHUNK_HEADER_SIZE.checked_add(FEATURE_SIZE.checked_mul(num_features as usize)?)?;
-        if (off_features as usize).checked_add(feature_bytes)? > buffer.len() {
+        if feature_bytes > read_u32(buffer, off_features as usize + 4) as usize {
             return None;
         }
 
         // Open CQDBs — pass remaining buffer from offset (C does this)
         let labels = CqdbReader::open(&buffer[off_labels as usize..])?;
         let attrs = CqdbReader::open(&buffer[off_attrs as usize..])?;
+
+        if labels.num() != num_labels as usize
+            || attrs.num() != num_attrs as usize
+            || num_labels > i32::MAX as u32
+            || num_attrs > i32::MAX as u32
+        {
+            return None;
+        }
+        for (off, count) in [(off_labelrefs, num_labels), (off_attrrefs, num_attrs)] {
+            let base = off as usize;
+            let offsets = read_u32(buffer, base + 8);
+            let bytes = read_u32(buffer, base + 4);
+            if offsets < count || offsets > (bytes - CHUNK_HEADER_SIZE as u32) / 4 {
+                return None;
+            }
+        }
 
         let reader = ModelReader {
             buffer,
@@ -183,11 +209,15 @@ impl<'a> ModelReader<'a> {
     }
 
     pub fn to_lid(&self, s: &str) -> Option<i32> {
-        self.labels.to_id(s)
+        self.labels
+            .to_id(s)
+            .filter(|&id| (id as u32) < self.num_labels)
     }
 
     pub fn to_aid(&self, s: &str) -> Option<i32> {
-        self.attrs.to_id(s)
+        self.attrs
+            .to_id(s)
+            .filter(|&id| (id as u32) < self.num_attrs)
     }
 
     /// Get a feature by ID.
@@ -215,65 +245,46 @@ impl<'a> ModelReader<'a> {
         })
     }
 
-    /// Get feature IDs associated with a label (transition features from this label).
+    /// Transition features for a label. Missing IDs yield an empty iterator.
     pub fn get_labelref(&self, lid: i32) -> FeatureRefIter<'a> {
-        if lid < 0 || lid as u32 >= self.num_labels {
-            return FeatureRefIter::empty();
-        }
-        self.read_featureref(self.off_labelrefs, lid as u32)
+        self.checked_labelref(lid)
+            .unwrap_or_else(FeatureRefIter::empty)
     }
 
-    /// Get feature IDs associated with an attribute (state features for this attribute).
+    /// State features for an attribute. Missing IDs yield an empty iterator.
     pub fn get_attrref(&self, aid: i32) -> FeatureRefIter<'a> {
-        if aid < 0 || aid as u32 >= self.num_attrs {
-            return FeatureRefIter::empty();
-        }
-        self.read_featureref(self.off_attrrefs, aid as u32)
+        self.checked_attrref(aid)
+            .unwrap_or_else(FeatureRefIter::empty)
     }
 
-    fn read_featureref(&self, chunk_offset: u32, index: u32) -> FeatureRefIter<'a> {
-        let base = chunk_offset as usize;
-        let num_offsets = match read_u32_checked(self.buffer, base + 8) {
-            Some(num_offsets) => num_offsets,
-            None => return FeatureRefIter::empty(),
-        };
-        if index >= num_offsets {
-            return FeatureRefIter::empty();
+    pub(crate) fn checked_labelref(&self, lid: i32) -> Option<FeatureRefIter<'a>> {
+        if lid as u32 >= self.num_labels {
+            return None;
         }
+        self.read_featureref(self.off_labelrefs, lid as usize)
+    }
 
-        // Skip chunk header (12 bytes), then read the absolute record offset.
-        let offset_delta = match 4usize.checked_mul(index as usize) {
-            Some(offset_delta) => offset_delta,
-            None => return FeatureRefIter::empty(),
-        };
-        let offset_pos = match (base + CHUNK_HEADER_SIZE).checked_add(offset_delta) {
-            Some(offset_pos) => offset_pos,
-            None => return FeatureRefIter::empty(),
-        };
-        let data_offset = match read_u32_checked(self.buffer, offset_pos) {
-            Some(data_offset) => data_offset as usize,
-            None => return FeatureRefIter::empty(),
-        };
-        let num = match read_u32_checked(self.buffer, data_offset) {
-            Some(num) => num as usize,
-            None => return FeatureRefIter::empty(),
-        };
-        let data_start = match data_offset.checked_add(4) {
-            Some(data_start) => data_start,
-            None => return FeatureRefIter::empty(),
-        };
-        let fid_bytes = match 4usize.checked_mul(num) {
-            Some(fid_bytes) => fid_bytes,
-            None => return FeatureRefIter::empty(),
-        };
-        let data_end = match data_start.checked_add(fid_bytes) {
-            Some(data_end) => data_end,
-            None => return FeatureRefIter::empty(),
-        };
-        if data_end > self.buffer.len() {
-            return FeatureRefIter::empty();
+    pub(crate) fn checked_attrref(&self, aid: i32) -> Option<FeatureRefIter<'a>> {
+        if aid as u32 >= self.num_attrs {
+            return None;
         }
-        FeatureRefIter::new(&self.buffer[data_start..data_end])
+        self.read_featureref(self.off_attrrefs, aid as usize)
+    }
+
+    fn read_featureref(&self, chunk_offset: u32, index: usize) -> Option<FeatureRefIter<'a>> {
+        // open() has checked the chunk boundary and the complete offset table.
+        let base = chunk_offset as usize;
+        let size = read_u32(self.buffer, base + 4) as usize;
+        let offsets = read_u32(self.buffer, base + 8) as usize;
+        let chunk = &self.buffer[base..base + size];
+        let offset = read_u32(chunk, CHUNK_HEADER_SIZE + index * 4) as usize;
+        if offset < base + CHUNK_HEADER_SIZE + 4 * offsets {
+            return None;
+        }
+        let record = chunk.get(offset - base..)?;
+        let count = read_u32_checked(record, 0)? as usize;
+        let bytes = record.get(4..)?.get(..count.checked_mul(4)?)?;
+        Some(FeatureRefIter::new(bytes))
     }
 
     // ── Header fields for dump ──────────────────────────────────────────

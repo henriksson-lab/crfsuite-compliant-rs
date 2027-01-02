@@ -22,7 +22,7 @@ fn read_u32(buf: &[u8], offset: usize) -> u32 {
 
 fn read_u32_checked(buf: &[u8], offset: usize) -> Option<u32> {
     Some(u32::from_le_bytes(
-        buf.get(offset..offset + 4)?.try_into().ok()?,
+        buf.get(offset..offset.checked_add(4)?)?.try_into().ok()?,
     ))
 }
 
@@ -83,7 +83,7 @@ impl<'a> CqdbReader<'a> {
                     return None;
                 }
                 // Actual record count = tbl_num / 2 (tables are 2× overallocated)
-                total_records += tbl_num / 2;
+                total_records = total_records.checked_add(tbl_num / 2)?;
                 *table = Table {
                     offset: tbl_offset,
                     num_buckets: tbl_num,
@@ -123,7 +123,7 @@ impl<'a> CqdbReader<'a> {
         }
 
         let mut k = ((hv >> 8) % n as u32) as usize;
-        loop {
+        for _ in 0..n {
             let bucket_offset = table.offset.checked_add(8usize.checked_mul(k)?)?;
             let bucket_hash = read_u32_checked(self.buffer, bucket_offset)?;
             let record_offset = read_u32_checked(self.buffer, bucket_offset + 4)?;
@@ -132,22 +132,14 @@ impl<'a> CqdbReader<'a> {
             }
             if bucket_hash == hv {
                 // Verify string match
-                let off = record_offset as usize;
-                if off + 8 > self.buffer.len() {
-                    return None;
-                }
-                let id = read_u32(self.buffer, off) as i32;
-                let ksize = read_u32(self.buffer, off + 4) as usize;
-                if ksize == 0 || off + 8 + ksize > self.buffer.len() {
-                    return None;
-                }
-                let key = &self.buffer[off + 8..off + 8 + ksize - 1]; // exclude null
+                let (id, key) = self.record(record_offset as usize)?;
                 if key == s.as_bytes() {
                     return Some(id);
                 }
             }
             k = (k + 1) % n;
         }
+        None
     }
 
     /// Look up a string by its integer ID.
@@ -159,18 +151,24 @@ impl<'a> CqdbReader<'a> {
             .bwd_offset
             .checked_add(4usize.checked_mul(id as usize)?)?;
         let offset = read_u32_checked(self.buffer, bwd_pos)? as usize;
-        if offset == 0 {
+        let (stored, key) = self.record(offset)?;
+        if stored != id {
             return None;
         }
-        if offset + 8 > self.buffer.len() {
-            return None;
-        }
-        let ksize = read_u32(self.buffer, offset + 4) as usize;
-        if ksize == 0 || offset + 8 + ksize > self.buffer.len() {
-            return None;
-        }
-        let key = &self.buffer[offset + 8..offset + 8 + ksize - 1]; // exclude null
         str::from_utf8(key).ok()
+    }
+
+    fn record(&self, offset: usize) -> Option<(i32, &[u8])> {
+        if offset < OFFSET_DATA {
+            return None;
+        }
+        let record = self.buffer.get(offset..)?;
+        let id = i32::try_from(read_u32_checked(record, 0)?).ok()?;
+        let size = read_u32_checked(record, 4)? as usize;
+        let key = record
+            .get(8..8usize.checked_add(size)?)?
+            .strip_suffix(&[0])?;
+        Some((id, key))
     }
 
     /// Number of records.
@@ -201,6 +199,7 @@ pub struct CqdbWriter {
     tables: Vec<WriterTable>,
     bwd: Vec<u32>,  // backward links (id → offset)
     bwd_num: usize, // highest id+1
+    records: usize,
 }
 
 impl CqdbWriter {
@@ -218,11 +217,34 @@ impl CqdbWriter {
                 .collect(),
             bwd: Vec::new(),
             bwd_num: 0,
+            records: 0,
         }
     }
 
     /// Add a string→id mapping. Strings should be added in order.
-    pub fn put(&mut self, s: &str, id: i32) {
+    pub fn put(&mut self, s: &str, id: i32) -> Result<(), &'static str> {
+        if id < 0 || s.as_bytes().contains(&0) {
+            return Err("CQDB requires non-negative IDs and NUL-free keys");
+        }
+        let bwd = if self.flag & 1 == 0 {
+            self.bwd_num.max(id as usize + 1)
+        } else {
+            0
+        };
+        let total = self.data.len() as u64
+            + 9
+            + s.len() as u64
+            + 16 * (self.records as u64 + 1)
+            + 4 * bwd as u64;
+        if total > u32::MAX as u64 || total > isize::MAX as u64 {
+            return Err("CQDB exceeds the supported size");
+        }
+        if bwd > self.bwd.len() {
+            self.bwd
+                .try_reserve(bwd - self.bwd.len())
+                .map_err(|_| "Cannot allocate CQDB index")?;
+        }
+        self.records += 1;
         let hv = hash_string(s);
         let t = (hv % NUM_TABLES as u32) as usize;
 
@@ -253,6 +275,7 @@ impl CqdbWriter {
                 self.bwd_num = uid + 1;
             }
         }
+        Ok(())
     }
 
     /// Finalize and return the complete CQDB chunk as bytes.
@@ -342,7 +365,7 @@ mod tests {
     #[test]
     fn test_cqdb_open_rejects_declared_size_past_buffer() {
         let mut writer = CqdbWriter::new(0);
-        writer.put("B-NP", 0);
+        writer.put("B-NP", 0).unwrap();
         let mut data = writer.close();
         let declared_size = (data.len() as u32) + 1;
         data[4..8].copy_from_slice(&declared_size.to_le_bytes());
@@ -356,7 +379,7 @@ mod tests {
 
         let mut writer = CqdbWriter::new(0);
         for &(id, s) in &entries {
-            writer.put(s, id);
+            writer.put(s, id).unwrap();
         }
         let data = writer.close();
 
@@ -375,7 +398,7 @@ mod tests {
         let mut writer = CqdbWriter::new(0);
         let entries: Vec<String> = (0..100).map(|i| format!("entry_{:04}", i)).collect();
         for (id, s) in entries.iter().enumerate() {
-            writer.put(s, id as i32);
+            writer.put(s, id as i32).unwrap();
         }
         let data = writer.close();
 

@@ -1,3 +1,4 @@
+use std::io::Write;
 mod cli_dump;
 mod cli_meta;
 mod iwa;
@@ -41,7 +42,12 @@ enum Commands {
 }
 
 fn main() {
-    let args: Vec<String> = std::env::args().collect();
+    let args: Vec<String> = std::env::args_os()
+        .map(|arg| {
+            arg.into_string()
+                .unwrap_or_else(|_| return_error("Arguments must be valid UTF-8".into()))
+        })
+        .collect();
     let program = args
         .first()
         .cloned()
@@ -74,7 +80,7 @@ fn main() {
                 if !learn_params::is_known_algorithm(normalized) {
                     return_error(format!("Unknown algorithm: {algorithm}"));
                 }
-                print!("{}", cli_meta::learn_help(&program));
+                write_help(&cli_meta::learn_help(&program));
                 std::process::exit(0);
             }
 
@@ -99,7 +105,7 @@ fn main() {
                 split: iwa::atoi(&split),
                 holdout: holdout
                     .as_deref()
-                    .map(|value| iwa::atoi(value) - 1)
+                    .map(|value| iwa::atoi(value).saturating_sub(1))
                     .unwrap_or(-1),
                 cross_validate,
                 seed: parse_seed(&seed),
@@ -119,7 +125,7 @@ fn main() {
             file,
         }) => {
             if command_help {
-                print!("{}", cli_meta::tag_help(&program));
+                write_help(&cli_meta::tag_help(&program));
                 std::process::exit(0);
             }
             tag::run_tag(tag::TagArgs {
@@ -142,7 +148,7 @@ fn main() {
     };
 
     if let Err(e) = result {
-        eprintln!("ERROR: {}", e);
+        let _ = writeln!(std::io::stderr().lock(), "ERROR: {}", e);
         std::process::exit(1);
     }
 }
@@ -151,12 +157,12 @@ fn parse_cli(program: &str, args: &[String]) -> Option<Commands> {
     let first = args.get(1)?;
 
     if first == "-h" || first == "--help" {
-        print!("{}", cli_meta::top_level_help(program));
+        write_help(&cli_meta::top_level_help(program));
         std::process::exit(0);
     }
 
     if first.starts_with('-') {
-        eprintln!("Unrecognized option {first}");
+        let _ = writeln!(std::io::stderr().lock(), "Unrecognized option {first}");
         std::process::exit(1);
     }
 
@@ -354,7 +360,7 @@ fn parse_dump(program: &str, args: &[String]) -> Commands {
         let arg = &args[i];
         if arg == "--" {
             if command_help {
-                print!("{}", cli_meta::dump_help(program));
+                write_help(&cli_meta::dump_help(program));
                 std::process::exit(0);
             }
             return Commands::Dump {
@@ -363,7 +369,7 @@ fn parse_dump(program: &str, args: &[String]) -> Commands {
         }
         if !is_option_operand(arg) {
             if command_help {
-                print!("{}", cli_meta::dump_help(program));
+                write_help(&cli_meta::dump_help(program));
                 std::process::exit(0);
             }
             return Commands::Dump {
@@ -377,7 +383,7 @@ fn parse_dump(program: &str, args: &[String]) -> Commands {
         i += 1;
     }
     if command_help {
-        print!("{}", cli_meta::dump_help(program));
+        write_help(&cli_meta::dump_help(program));
         std::process::exit(0);
     }
     Commands::Dump { model: None }
@@ -424,23 +430,36 @@ fn reject_long_value(name: &str, value: Option<&str>, flag: &mut bool) {
 }
 
 fn missing_option_value(option: &str) -> ! {
-    eprintln!("Option {option} requires an argument");
+    let _ = writeln!(
+        std::io::stderr().lock(),
+        "Option {option} requires an argument"
+    );
     std::process::exit(1);
 }
 
 fn unrecognized_option(option: &str) -> ! {
-    eprintln!("Unrecognized option {option}");
+    let _ = writeln!(std::io::stderr().lock(), "Unrecognized option {option}");
     std::process::exit(1);
 }
 
 fn parse_seed(value: &str) -> u64 {
     value.parse::<u64>().unwrap_or_else(|_| {
-        eprintln!("Invalid seed: {value}");
+        let _ = writeln!(std::io::stderr().lock(), "Invalid seed: {value}");
         std::process::exit(1);
     })
 }
 
 fn return_error(message: String) -> ! {
-    eprintln!("ERROR: {message}");
+    let _ = writeln!(std::io::stderr().lock(), "ERROR: {message}");
     std::process::exit(1);
+}
+
+fn write_help(help: &str) {
+    let mut stdout = std::io::stdout().lock();
+    if let Err(e) = stdout
+        .write_all(help.as_bytes())
+        .and_then(|_| stdout.flush())
+    {
+        return_error(e.to_string());
+    }
 }

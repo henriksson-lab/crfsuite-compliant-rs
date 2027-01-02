@@ -119,7 +119,10 @@ def env_with_library_path(path: pathlib.Path | None) -> dict[str, str]:
     env = os.environ.copy()
     if path is not None:
         old = env.get("LD_LIBRARY_PATH")
-        env["LD_LIBRARY_PATH"] = str(path) if not old else f"{path}:{old}"
+        libraries = [str(path), str(path.parents[1] / "cqdb" / ".libs")]
+        if old:
+            libraries.append(old)
+        env["LD_LIBRARY_PATH"] = os.pathsep.join(libraries)
     return env
 
 

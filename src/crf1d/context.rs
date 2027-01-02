@@ -17,6 +17,7 @@ pub struct Crf1dContext {
     pub(crate) num_labels: usize,
     pub(crate) num_items: usize,
     cap_items: usize,
+    viterbi_row: Vec<f64>,
 
     // Score matrices [T * L] or [L * L]
     pub(crate) state: Vec<f64>, // [T][L] state scores (log domain)
@@ -40,14 +41,142 @@ pub struct Crf1dContext {
     pub(crate) log_norm: f64,
 }
 
+fn finite(value: f64) -> Result<f64, &'static str> {
+    if value.is_finite() {
+        Ok(value)
+    } else {
+        Err("non-finite CRF result")
+    }
+}
+
+pub(crate) fn matrix_fits(rows: usize, columns: usize) -> bool {
+    rows.checked_mul(columns).is_some_and(|n| {
+        n <= i32::MAX as usize && n <= isize::MAX as usize / std::mem::size_of::<f64>()
+    })
+}
+
 impl Crf1dContext {
-    pub fn new(flag: i32, num_labels: usize, cap_items: usize) -> Self {
+    /// Allocate a context after checking every matrix dimension used by the kernels.
+    pub fn new(flag: i32, num_labels: usize, cap_items: usize) -> Result<Self, &'static str> {
+        if num_labels == 0
+            || !matrix_fits(num_labels, num_labels)
+            || !matrix_fits(cap_items, num_labels)
+        {
+            return Err("invalid context dimensions");
+        }
+        Ok(Self::new_validated(flag, num_labels, cap_items))
+    }
+
+    pub fn set_num_items(&mut self, t: usize) -> Result<(), &'static str> {
+        if !matrix_fits(t, self.num_labels) {
+            return Err("invalid sequence length");
+        }
+        self.set_num_items_validated(t);
+        Ok(())
+    }
+
+    pub fn state_score(&self, t: usize) -> Option<&[f64]> {
+        (t < self.num_items).then(|| self.state_score_validated(t))
+    }
+    pub fn state_score_mut(&mut self, t: usize) -> Option<&mut [f64]> {
+        (t < self.num_items).then(|| self.state_score_mut_validated(t))
+    }
+    pub fn trans_score(&self, label: usize) -> Option<&[f64]> {
+        (label < self.num_labels).then(|| self.trans_score_validated(label))
+    }
+
+    fn require_marginals(&self) -> Result<(), &'static str> {
+        if self.flag & CTXF_MARGINALS == 0 {
+            return Err("marginal buffers disabled");
+        }
+        Ok(())
+    }
+
+    pub fn exp_state(&mut self) -> Result<(), &'static str> {
+        self.require_marginals()?;
+        self.exp_state_validated();
+        Ok(())
+    }
+    pub fn exp_transition(&mut self) -> Result<(), &'static str> {
+        self.require_marginals()?;
+        self.exp_transition_validated();
+        Ok(())
+    }
+    pub fn alpha_score(&mut self) -> Result<(), &'static str> {
+        self.require_marginals()?;
+        if self.num_items == 0 {
+            return Err("empty sequence");
+        }
+        self.alpha_score_validated();
+        Ok(())
+    }
+    pub fn beta_score(&mut self) -> Result<(), &'static str> {
+        self.require_marginals()?;
+        if self.num_items == 0 {
+            return Err("empty sequence");
+        }
+        self.beta_score_validated();
+        Ok(())
+    }
+    pub fn marginals(&mut self) -> Result<(), &'static str> {
+        self.require_marginals()?;
+        if self.num_items == 0 {
+            return Err("empty sequence");
+        }
+        self.marginals_validated();
+        Ok(())
+    }
+    pub fn marginal_point(&self, label: usize, t: usize) -> Result<f64, &'static str> {
+        self.require_marginals()?;
+        if label >= self.num_labels || t >= self.num_items {
+            return Err("invalid marginal index");
+        }
+        finite(self.marginal_point_validated(label, t))
+    }
+    pub fn marginal_path(
+        &self,
+        path: &[i32],
+        begin: usize,
+        end: usize,
+    ) -> Result<f64, &'static str> {
+        self.require_marginals()?;
+        if begin >= end
+            || end > self.num_items
+            || end > path.len()
+            || path[begin..end]
+                .iter()
+                .any(|&v| v as usize >= self.num_labels)
+        {
+            return Err("invalid marginal path");
+        }
+        finite(self.marginal_path_validated(path, begin, end))
+    }
+    pub fn score(&self, labels: &[i32]) -> Result<f64, &'static str> {
+        if self.num_items == 0
+            || labels.len() < self.num_items
+            || labels[..self.num_items]
+                .iter()
+                .any(|&v| v as usize >= self.num_labels)
+        {
+            return Err("invalid path");
+        }
+        finite(self.score_validated(labels))
+    }
+    pub fn viterbi(&mut self, labels: &mut [i32]) -> Result<f64, &'static str> {
+        if self.num_items == 0 || labels.len() < self.num_items {
+            return Err("invalid output length");
+        }
+        finite(self.viterbi_validated(labels))
+    }
+
+    pub(crate) fn new_validated(flag: i32, num_labels: usize, cap_items: usize) -> Self {
         let l = num_labels;
         let mut ctx = Crf1dContext {
             flag,
             num_labels: l,
             num_items: 0,
             cap_items: 0,
+            viterbi_row: Vec::new(),
             state: Vec::new(),
             trans: vec![0.0; l * l],
             alpha_score: Vec::new(),
@@ -70,13 +199,13 @@ impl Crf1dContext {
             log_norm: 0.0,
         };
         if cap_items > 0 {
-            ctx.set_num_items(cap_items);
+            ctx.set_num_items_validated(cap_items);
         }
         ctx.num_items = 0;
         ctx
     }
 
-    pub fn set_num_items(&mut self, t: usize) {
+    pub(crate) fn set_num_items_validated(&mut self, t: usize) {
         self.num_items = t;
         if self.cap_items >= t {
             return;
@@ -132,13 +261,13 @@ impl Crf1dContext {
         }
     }
 
-    pub fn exp_state(&mut self) {
+    pub(crate) fn exp_state_validated(&mut self) {
         let n = self.num_items * self.num_labels;
         veccopy(&mut self.exp_state[..n], &self.state[..n]);
         vecexp(&mut self.exp_state[..n]);
     }
 
-    pub fn exp_transition(&mut self) {
+    pub(crate) fn exp_transition_validated(&mut self) {
         let n = self.num_labels * self.num_labels;
         veccopy(&mut self.exp_trans[..n], &self.trans[..n]);
         vecexp(&mut self.exp_trans[..n]);
@@ -153,19 +282,19 @@ impl Crf1dContext {
     }
 
     #[inline]
-    pub fn state_score(&self, t: usize) -> &[f64] {
+    pub(crate) fn state_score_validated(&self, t: usize) -> &[f64] {
         let l = self.num_labels;
         &self.state[t * l..(t + 1) * l]
     }
 
     #[inline]
-    pub fn state_score_mut(&mut self, t: usize) -> &mut [f64] {
+    pub(crate) fn state_score_mut_validated(&mut self, t: usize) -> &mut [f64] {
         let l = self.num_labels;
         &mut self.state[t * l..(t + 1) * l]
     }
 
     #[inline]
-    pub fn trans_score(&self, i: usize) -> &[f64] {
+    pub(crate) fn trans_score_validated(&self, i: usize) -> &[f64] {
         let l = self.num_labels;
         &self.trans[i * l..(i + 1) * l]
     }
@@ -178,7 +307,7 @@ impl Crf1dContext {
 
     // ── Forward algorithm (alpha scores) ────────────────────────────────
 
-    pub fn alpha_score(&mut self) {
+    pub(crate) fn alpha_score_validated(&mut self) {
         self.require_non_empty("alpha_score");
         let t_max = self.num_items;
         let l = self.num_labels;
@@ -235,7 +364,7 @@ impl Crf1dContext {
 
     // ── Backward algorithm (beta scores) ────────────────────────────────
 
-    pub fn beta_score(&mut self) {
+    pub(crate) fn beta_score_validated(&mut self) {
         self.require_non_empty("beta_score");
         let t_max = self.num_items;
         let l = self.num_labels;
@@ -272,7 +401,7 @@ impl Crf1dContext {
 
     // ── Marginal probabilities ──────────────────────────────────────────
 
-    pub fn marginals(&mut self) {
+    pub(crate) fn marginals_validated(&mut self) {
         self.require_non_empty("marginals");
         let t_max = self.num_items;
         let l = self.num_labels;
@@ -309,14 +438,14 @@ impl Crf1dContext {
         }
     }
 
-    pub fn marginal_point(&self, label: usize, t: usize) -> f64 {
+    pub(crate) fn marginal_point_validated(&self, label: usize, t: usize) -> f64 {
         self.require_non_empty("marginal_point");
         let l = self.num_labels;
         let start = t * l;
         self.alpha_score[start + label] * self.beta_score[start + label] / self.scale_factor[t]
     }
 
-    pub fn marginal_path(&self, path: &[i32], begin: usize, end: usize) -> f64 {
+    pub(crate) fn marginal_path_validated(&self, path: &[i32], begin: usize, end: usize) -> f64 {
         self.require_non_empty("marginal_path");
         assert!(begin < end, "marginal_path requires a non-empty path range");
         assert!(
@@ -346,7 +475,7 @@ impl Crf1dContext {
 
     // ── Score a path (log domain) ───────────────────────────────────────
 
-    pub fn score(&self, labels: &[i32]) -> f64 {
+    pub(crate) fn score_validated(&self, labels: &[i32]) -> f64 {
         self.require_non_empty("score");
         let t_max = self.num_items;
         assert!(
@@ -355,14 +484,14 @@ impl Crf1dContext {
         );
 
         let mut i = labels[0] as usize;
-        let state0 = self.state_score(0);
+        let state0 = self.state_score_validated(0);
         let mut ret = state0[i];
 
         #[allow(clippy::needless_range_loop)]
         for t in 1..t_max {
             let j = labels[t] as usize;
-            let trans_row = self.trans_score(i);
-            let state_t = self.state_score(t);
+            let trans_row = self.trans_score_validated(i);
+            let state_t = self.state_score_validated(t);
             ret += trans_row[j];
             ret += state_t[j];
             i = j;
@@ -376,7 +505,7 @@ impl Crf1dContext {
 
     // ── Viterbi decoding (log domain) ───────────────────────────────────
 
-    pub fn viterbi(&mut self, labels: &mut [i32]) -> f64 {
+    pub(crate) fn viterbi_validated(&mut self, labels: &mut [i32]) -> f64 {
         self.require_non_empty("viterbi");
         let t_max = self.num_items;
         let l = self.num_labels;
@@ -395,57 +524,41 @@ impl Crf1dContext {
             th
         };
 
-        // t=0: alpha[0][j] = state[0][j]
-        {
-            let state0 = &self.state[..l];
-            self.alpha_score[..l].copy_from_slice(state0);
+        // Viterbi must not overwrite forward probabilities that a tagger
+        // has already cached. Only two score rows are needed for decoding.
+        if self.backward_edge.len() < t_max * l {
+            self.backward_edge.resize(t_max * l, 0);
         }
-
-        // t=1..T-1
-        unsafe {
-            let alpha = self.alpha_score.as_mut_ptr();
-            let trans = self.trans.as_ptr();
-            let state = self.state.as_ptr();
-            let back = self.backward_edge.as_mut_ptr();
-
-            // All pointer arithmetic below stays within buffers sized by
-            // set_num_items(): alpha/state/backward_edge have cap_items * L
-            // entries, and trans has L * L entries.
-            for t in 1..t_max {
-                let prev_start = (t - 1) * l;
-                let cur_start = t * l;
-                let back_start = t * l;
+        self.viterbi_row.resize(l, 0.);
+        self.row.copy_from_slice(&self.state[..l]);
+        let mut previous = &mut self.row;
+        let mut current = &mut self.viterbi_row;
+        for t in 1..t_max {
+            let start = t * l;
+            let back = &mut self.backward_edge[start..start + l];
+            current.fill(f64::MIN);
+            back.fill(0);
+            for (i, &prev) in previous.iter().enumerate() {
+                let transition = &self.trans[i * l..(i + 1) * l];
                 for j in 0..l {
-                    *alpha.add(cur_start + j) = f64::MIN;
-                    *back.add(back_start + j) = 0;
-                }
-
-                for i in 0..l {
-                    let prev_score = *alpha.add(prev_start + i);
-                    let trans_row = trans.add(i * l);
-                    for j in 0..l {
-                        let score = prev_score + *trans_row.add(j);
-                        let cur = alpha.add(cur_start + j);
-                        if *cur < score {
-                            *cur = score;
-                            *back.add(back_start + j) = i as i32;
-                        }
+                    let score = prev + transition[j];
+                    if current[j] < score {
+                        current[j] = score;
+                        back[j] = i as i32;
                     }
                 }
-
-                for j in 0..l {
-                    *alpha.add(cur_start + j) += *state.add(cur_start + j);
-                }
             }
+            for (v, state) in current.iter_mut().zip(&self.state[start..start + l]) {
+                *v += state;
+            }
+            std::mem::swap(&mut previous, &mut current);
         }
-
         // Find best final label
-        let last_start = (t_max - 1) * l;
         let mut max_score = f64::MIN;
         labels[t_max - 1] = 0;
-        for i in 0..l {
-            if max_score < self.alpha_score[last_start + i] {
-                max_score = self.alpha_score[last_start + i];
+        for (i, &score) in previous.iter().enumerate() {
+            if max_score < score {
+                max_score = score;
                 labels[t_max - 1] = i as i32;
             }
         }
@@ -474,8 +587,8 @@ mod tests {
     #[test]
     fn test_viterbi_simple() {
         // 2 labels, 2 items
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI, 2, 2);
-        ctx.set_num_items(2);
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI, 2, 2);
+        ctx.set_num_items_validated(2);
 
         // State scores: item 0 prefers label 0, item 1 prefers label 1
         ctx.state[0] = 2.0;
@@ -490,7 +603,7 @@ mod tests {
         ctx.trans[3] = 0.0; // from 1: [1→0, 1→1]
 
         let mut labels = vec![0i32; 2];
-        let score = ctx.viterbi(&mut labels);
+        let score = ctx.viterbi_validated(&mut labels);
 
         // Best path: 0 → 1 (score = 2.0 + 1.0 + 2.0 = 5.0)
         assert_eq!(labels, vec![0, 1]);
@@ -502,8 +615,8 @@ mod tests {
         // After forward-backward, marginals at each position should sum to ~1.0
         let l = 3;
         let t = 4;
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, l, t);
-        ctx.set_num_items(t);
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI | CTXF_MARGINALS, l, t);
+        ctx.set_num_items_validated(t);
 
         // Set some state/trans scores
         for (i, score) in ctx.state.iter_mut().take(t * l).enumerate() {
@@ -513,15 +626,15 @@ mod tests {
             *score = (i as f64) * 0.2 - 0.5;
         }
 
-        ctx.exp_state();
-        ctx.exp_transition();
-        ctx.alpha_score();
-        ctx.beta_score();
-        ctx.marginals();
+        ctx.exp_state_validated();
+        ctx.exp_transition_validated();
+        ctx.alpha_score_validated();
+        ctx.beta_score_validated();
+        ctx.marginals_validated();
 
         // Check marginals sum to ~1 at each position
         for pos in 0..t {
-            let sum: f64 = (0..l).map(|j| ctx.marginal_point(j, pos)).sum();
+            let sum: f64 = (0..l).map(|j| ctx.marginal_point_validated(j, pos)).sum();
             assert!(
                 (sum - 1.0).abs() < 1e-10,
                 "marginals at t={} sum to {} instead of 1.0",
@@ -535,8 +648,8 @@ mod tests {
     fn test_score_matches_viterbi() {
         let l = 3;
         let t = 3;
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, l, t);
-        ctx.set_num_items(t);
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI | CTXF_MARGINALS, l, t);
+        ctx.set_num_items_validated(t);
 
         for (i, score) in ctx.state.iter_mut().take(t * l).enumerate() {
             *score = (i as f64) * 0.5 - 2.0;
@@ -546,10 +659,10 @@ mod tests {
         }
 
         let mut labels = vec![0i32; t];
-        let viterbi_score = ctx.viterbi(&mut labels);
+        let viterbi_score = ctx.viterbi_validated(&mut labels);
 
         // Score the viterbi path
-        let path_score = ctx.score(&labels);
+        let path_score = ctx.score_validated(&labels);
         assert!(
             (viterbi_score - path_score).abs() < 1e-10,
             "viterbi score {} != path score {}",
@@ -561,17 +674,17 @@ mod tests {
     #[test]
     fn test_single_item_forward_backward_matches_c_scaling() {
         let l = 3;
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, l, 1);
-        ctx.set_num_items(1);
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI | CTXF_MARGINALS, l, 1);
+        ctx.set_num_items_validated(1);
         ctx.state[0] = -1.0;
         ctx.state[1] = 0.0;
         ctx.state[2] = 1.0;
 
-        ctx.exp_state();
+        ctx.exp_state_validated();
         let z: f64 = ctx.exp_state[..l].iter().sum();
-        ctx.alpha_score();
-        ctx.beta_score();
-        ctx.marginals();
+        ctx.alpha_score_validated();
+        ctx.beta_score_validated();
+        ctx.marginals_validated();
 
         assert_eq!(ctx.scale_factor[0], 1.0 / z);
         assert_eq!(ctx.beta_score, vec![ctx.scale_factor[0]; l]);
@@ -585,15 +698,15 @@ mod tests {
     #[test]
     fn test_forward_backward_all_underflow_matches_c_scaling() {
         let l = 2;
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, l, 1);
-        ctx.set_num_items(1);
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI | CTXF_MARGINALS, l, 1);
+        ctx.set_num_items_validated(1);
         ctx.state[0] = -1000.0;
         ctx.state[1] = -1000.0;
 
-        ctx.exp_state();
-        ctx.alpha_score();
-        ctx.beta_score();
-        ctx.marginals();
+        ctx.exp_state_validated();
+        ctx.alpha_score_validated();
+        ctx.beta_score_validated();
+        ctx.marginals_validated();
 
         assert_eq!(ctx.exp_state[..l], [0.0, 0.0]);
         assert_eq!(ctx.scale_factor[0], 1.0);
@@ -607,29 +720,32 @@ mod tests {
     fn test_viterbi_tie_breaks_to_lowest_label_like_c() {
         let l = 3;
         let t = 2;
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI, l, t);
-        ctx.set_num_items(t);
+        let mut ctx = Crf1dContext::new_validated(CTXF_VITERBI, l, t);
+        ctx.set_num_items_validated(t);
 
         let mut labels = vec![-1; t];
-        let score = ctx.viterbi(&mut labels);
+        let score = ctx.viterbi_validated(&mut labels);
 
         assert_eq!(score, 0.0);
         assert_eq!(labels, vec![0, 0]);
     }
 
     #[test]
-    #[should_panic(expected = "alpha_score requires at least one item")]
-    fn alpha_score_rejects_zero_length_context() {
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI | CTXF_MARGINALS, 2, 0);
-        ctx.exp_state();
-        ctx.alpha_score();
-    }
-
-    #[test]
-    #[should_panic(expected = "viterbi requires at least one item")]
-    fn viterbi_rejects_zero_length_context() {
-        let mut ctx = Crf1dContext::new(CTXF_VITERBI, 2, 0);
-        let mut labels = Vec::new();
-        ctx.viterbi(&mut labels);
+    fn rejects_bad_dimensions_and_indices() {
+        assert!(Crf1dContext::new(CTXF_MARGINALS, usize::MAX, 1).is_err());
+        let mut ctx = Crf1dContext::new(CTXF_VITERBI, 2, 0).unwrap();
+        assert!(ctx.set_num_items(usize::MAX).is_err());
+        assert!(ctx.viterbi(&mut []).is_err());
+        ctx.set_num_items(1).unwrap();
+        assert!(ctx.alpha_score().is_err());
+        assert!(ctx.exp_transition().is_err());
+        assert!(ctx.state_score(1).is_none());
+        assert!(ctx.score(&[-1]).is_err());
+        assert!(ctx.viterbi(&mut []).is_err());
+        let mut ctx = Crf1dContext::new(CTXF_MARGINALS, 2, 0).unwrap();
+        assert!(ctx.alpha_score().is_err());
+        ctx.set_num_items(1).unwrap();
+        assert!(ctx.marginal_path(&[3], 0, 1).is_err());
+        assert!(ctx.marginal_point(2, 0).is_err());
     }
 }

@@ -26,13 +26,32 @@ pub fn train_l2sgd(
     log: &mut LogFn,
     holdout: Option<&mut HoldoutFn<'_>>,
     rng: &mut TrainerRng,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, &'static str> {
+    use crate::train::nonnegative;
+    encoder.validate_training(instances)?;
+    if options.max_iterations <= 0
+        || options.period <= 0
+        || options.c2 <= 0.
+        || options.calibration_eta <= 0.
+        || options.calibration_rate <= 1.
+        || options.calibration_samples <= 0
+        || options.calibration_candidates <= 0
+        || options.calibration_max_trials <= 0
+        || !nonnegative(&[
+            options.c2,
+            options.delta,
+            options.calibration_eta,
+            options.calibration_rate,
+        ])
+    {
+        return Err("invalid l2sgd training parameters");
+    }
     let k = encoder.num_features;
     let n = instances.len();
     let lambda = 2.0 * options.c2 / n as f64;
     let mut w = vec![0.0f64; k];
     let mut perm: Vec<usize> = (0..n).collect();
-    let encoded_instances = encoder.encode_batch(instances);
+    let encoded_instances = encoder.encode_batch_validated(instances)?;
 
     (log)("Stochastic Gradient Descent (SGD)\n");
     (log)(&format!("c2: {:.6}\n", options.c2));
@@ -50,6 +69,9 @@ pub fn train_l2sgd(
         log,
         rng,
     );
+    if !t0.is_finite() || t0 <= 0.0 {
+        return Err("invalid calibrated step size");
+    }
     let loss = l2sgd_epochs(
         encoder,
         &encoded_instances,
@@ -66,10 +88,13 @@ pub fn train_l2sgd(
         rng,
     );
 
+    if !loss.is_finite() || loss == f64::MAX {
+        return Err("SGD produced no finite solution");
+    }
     (log)(&format!("Loss: {}\n", format_c_loss(loss)));
     (log)("Total seconds required for training: 0.000\n\n");
 
-    w
+    crate::train::finish(w)
 }
 
 #[allow(clippy::too_many_arguments)]
@@ -93,7 +118,7 @@ fn l2sgd_epochs(
     let mut decay = 1.0f64;
     let mut best_sum_loss = f64::MAX;
     let mut best_w = Vec::new();
-    let period = period.max(1) as usize;
+    let period = period.max(1).min(num_epochs) as usize;
     let mut pf = vec![0.0f64; period];
     let mut stopped = false;
 
@@ -108,8 +133,9 @@ fn l2sgd_epochs(
             let eta = 1.0 / (lambda * (t0 + t));
             decay *= 1.0 - eta * lambda;
             let gain = eta / decay;
-            let loss =
-                encoder.objective_and_gradients_online_encoded_flat(instances, idx, w, decay, gain);
+            let loss = encoder.objective_and_gradients_online_encoded_flat_validated(
+                instances, idx, w, decay, gain,
+            );
             sum_loss += loss;
             t += 1.0;
         }
@@ -199,8 +225,8 @@ fn l2sgd_calibration_epoch(
         let eta = 1.0 / (lambda * (t0 + t));
         decay *= 1.0 - eta * lambda;
         let gain = eta / decay;
-        let loss =
-            encoder.objective_and_gradients_online_encoded_flat(instances, idx, w, decay, gain);
+        let loss = encoder
+            .objective_and_gradients_online_encoded_flat_validated(instances, idx, w, decay, gain);
         sum_loss += loss;
         t += 1.0;
     }
@@ -254,8 +280,8 @@ fn l2sgd_calibration(
 
     let mut init_loss = 0.0;
     for &idx in perm.iter().take(samples) {
-        init_loss +=
-            encoder.objective_and_gradients_online_encoded_flat(instances, idx, w, 1.0, 0.0);
+        init_loss += encoder
+            .objective_and_gradients_online_encoded_flat_validated(instances, idx, w, 1.0, 0.0);
     }
     (log)(&format!("Initial loss: {:.6}\n", init_loss));
 

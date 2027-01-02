@@ -21,13 +21,28 @@ pub fn train_lbfgs(
     max_linesearch: i32,
     log: &mut LogFn,
     mut holdout: Option<&mut HoldoutFn<'_>>,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, &'static str> {
+    use crate::train::nonnegative;
+    encoder.validate_training(instances)?;
+    if max_iterations < 0
+        || num_memories <= 0
+        || period < 0
+        || max_linesearch <= 0
+        || !nonnegative(&[epsilon, c1, c2, delta])
+    {
+        return Err("invalid lbfgs training parameters");
+    }
     let k = encoder.num_features;
     let mut w = vec![0.0f64; k];
-    let encoded_instances = encoder.encode_batch(instances);
-    // liblbfgs invokes evaluate/progress synchronously; the raw pointer avoids
-    // RefCell checks in the line-search hot path while keeping callback access.
-    let encoder_ptr: *mut Crf1dEncoder = encoder;
+    // A frequency cutoff can legitimately remove every feature. In that case
+    // the constant model is already complete and there is nothing to optimize.
+    if k == 0 {
+        (log)("L-BFGS terminated with error code (-1020)\n");
+        return Ok(w);
+    }
+    let encoded_instances = encoder.encode_batch_validated(instances)?;
+    // The solver calls these two closures synchronously, never concurrently.
+    let encoder = std::cell::RefCell::new(encoder);
     let ls = match linesearch {
         "Backtracking" => LineSearch::BacktrackingWolfe,
         "StrongBacktracking" => LineSearch::BacktrackingStrongWolfe,
@@ -62,10 +77,9 @@ pub fn train_lbfgs(
 
     // Evaluate callback: objective + gradients
     let mut evaluate = |w: &[f64], g: &mut [f64], _step: f64| -> f64 {
-        let f = unsafe {
-            (&mut *encoder_ptr).objective_and_gradients_batch_encoded_flat(&encoded_instances, w, g)
-        };
-
+        let f = encoder
+            .borrow_mut()
+            .objective_and_gradients_batch_encoded_flat_validated(&encoded_instances, w, g);
         add_l2_regularization(f, g, w, c2)
     };
 
@@ -78,9 +92,7 @@ pub fn train_lbfgs(
         );
         (log)(&message);
         if let Some(eval) = holdout.as_deref_mut() {
-            unsafe {
-                eval(&mut *encoder_ptr, prgr.x, log);
-            }
+            eval(&mut encoder.borrow_mut(), prgr.x, log);
         }
         (log)("\n");
         true // continue (true = keep going)
@@ -101,14 +113,17 @@ pub fn train_lbfgs(
         Err(lbfgs::LbfgsError::MaximumIteration) => {
             (log)("L-BFGS terminated with the maximum number of iterations\n");
         }
-        Err(e) => (log)(&format!(
-            "L-BFGS terminated with error code ({})\n",
-            lbfgs_error_code(e)
-        )),
+        Err(e) => {
+            (log)(&format!(
+                "L-BFGS terminated with error code ({})\n",
+                lbfgs_error_code(e)
+            ));
+            return Err("L-BFGS optimization failed");
+        }
     };
     (log)("Total seconds required for training: 0.000\n\n");
 
-    w
+    crate::train::finish(w)
 }
 
 fn lbfgs_error_code(error: &lbfgs::LbfgsError) -> i32 {

@@ -45,7 +45,7 @@ pub fn load_training_data(
         let mut is_first_field = true;
 
         loop {
-            let token = iwa.read();
+            let token = iwa.read()?;
             match token.token_type {
                 TokenType::Boi => {
                     label_id = -1;

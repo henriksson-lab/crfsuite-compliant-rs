@@ -44,6 +44,32 @@ impl FeatureKey {
 pub fn generate_features(
     instances: &[Instance],
     num_labels: usize,
+    num_attrs: usize,
+    min_freq: f64,
+    connect_all_attrs: bool,
+    connect_all_edges: bool,
+) -> Result<Vec<Feature>, &'static str> {
+    super::encode::validate_instances(instances, num_labels, num_attrs)?;
+    if !min_freq.is_finite() {
+        return Err("invalid frequency threshold");
+    }
+    let features = generate_features_validated(
+        instances,
+        num_labels,
+        num_attrs,
+        min_freq,
+        connect_all_attrs,
+        connect_all_edges,
+    );
+    if features.iter().any(|f| !f.freq.is_finite()) {
+        return Err("non-finite frequency");
+    }
+    Ok(features)
+}
+
+pub(crate) fn generate_features_validated(
+    instances: &[Instance],
+    num_labels: usize,
     _num_attrs: usize,
     min_freq: f64,
     connect_all_attrs: bool,
@@ -196,7 +222,7 @@ mod tests {
             vec![vec![(0, 1.0), (1, 1.0)], vec![(2, 1.0)]],
             vec![0, 1],
         )];
-        let features = generate_features(&instances, 2, 3, 0.0, false, false);
+        let features = generate_features(&instances, 2, 3, 0.0, false, false).unwrap();
 
         // Should have state features: (0,0,0), (0,1,0), (0,2,1)
         // And transition feature: (1,0,1)
@@ -224,7 +250,7 @@ mod tests {
     #[test]
     fn test_possible_states_only_use_observed_attributes() {
         let instances = vec![make_instance(vec![vec![(0, 1.0)]], vec![0])];
-        let features = generate_features(&instances, 2, 2, 0.0, true, false);
+        let features = generate_features(&instances, 2, 2, 0.0, true, false).unwrap();
         let keys: Vec<_> = features
             .iter()
             .map(|f| (f.ftype, f.src, f.dst, f.freq))
@@ -236,7 +262,7 @@ mod tests {
     #[test]
     fn first_feature_frequency_preserves_negative_zero_bits() {
         let instances = vec![make_instance(vec![vec![(0, -0.0)]], vec![0])];
-        let features = generate_features(&instances, 1, 1, -1.0, false, false);
+        let features = generate_features(&instances, 1, 1, -1.0, false, false).unwrap();
 
         assert_eq!(features.len(), 1);
         assert_eq!(features[0].freq.to_bits(), (-0.0f64).to_bits());
@@ -245,7 +271,7 @@ mod tests {
     #[test]
     fn possible_states_do_not_overwrite_negative_zero_frequency() {
         let instances = vec![make_instance(vec![vec![(0, -0.0)]], vec![0])];
-        let features = generate_features(&instances, 2, 1, -1.0, true, false);
+        let features = generate_features(&instances, 2, 1, -1.0, true, false).unwrap();
 
         assert_eq!(features.len(), 2);
         assert_eq!(

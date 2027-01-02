@@ -17,6 +17,7 @@
 #![allow(clippy::excessive_precision)]
 
 use std::path::PathBuf;
+#[cfg(feature = "cli")]
 use std::process::Command;
 
 use crfsuite_compliant_rs::crf1d::tag::Crf1dTagger;
@@ -29,6 +30,7 @@ fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
+#[cfg(feature = "cli")]
 fn rust_bin() -> PathBuf {
     if let Some(bin) = option_env!("CARGO_BIN_EXE_crfsuite-compliant-rs") {
         return PathBuf::from(bin);
@@ -56,6 +58,7 @@ fn gecco_model_bytes() -> Option<Vec<u8>> {
     Some(std::fs::read(path).expect("read GECCO model"))
 }
 
+#[cfg(feature = "cli")]
 fn gecco_iwa_path(name: &str) -> Option<PathBuf> {
     let path = test_data(name);
     if !path.exists() {
@@ -89,29 +92,30 @@ fn build_instance(model: &ModelReader, features: &[Vec<&str>]) -> Instance {
 
 /// Get marginal P(label="1" | x) for each position via the library API.
 fn library_marginals(model: &ModelReader, features: &[Vec<&str>]) -> Vec<f64> {
-    let mut tagger = Crf1dTagger::new(model);
+    let mut tagger = Crf1dTagger::new(model).unwrap();
     let inst = build_instance(model, features);
-    tagger.set(&inst);
+    tagger.set(&inst).unwrap();
 
     let label_1 = model.to_lid("1").expect("model must have label '1'");
     (0..features.len())
-        .map(|t| tagger.marginal_point(label_1, t as i32))
+        .map(|t| tagger.marginal_point(label_1, t as i32).unwrap())
         .collect()
 }
 
 fn canonical_library_marginals(model: &ModelReader, features: &[Vec<&str>]) -> Vec<f64> {
-    let mut tagger = Crf1dTagger::new(model);
+    let mut tagger = Crf1dTagger::new(model).unwrap();
     let inst = build_instance(model, features);
-    tagger.set_canonical(&inst);
+    tagger.set_canonical(&inst).unwrap();
 
     let label_1 = model.to_lid("1").expect("model must have label '1'");
     (0..features.len())
-        .map(|t| tagger.marginal_point(label_1, t as i32))
+        .map(|t| tagger.marginal_point(label_1, t as i32).unwrap())
         .collect()
 }
 
 /// Parse marginals from C/Rust CLI `-l` output.
 /// Each line looks like: `0\t0:0.999998\t1:0.000002`
+#[cfg(feature = "cli")]
 fn parse_cli_marginals(output: &str) -> Vec<f64> {
     output
         .lines()
@@ -364,7 +368,7 @@ fn gecco_library_marginals_window_mid() {
 
 // ── CLI cross-validation tests ─────────────────────────────────────────────
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 macro_rules! skip_without_c {
     () => {
         let c = project_root().join("crfsuite/frontend/.libs/crfsuite");
@@ -375,6 +379,7 @@ macro_rules! skip_without_c {
     };
 }
 
+#[cfg(feature = "cli")]
 fn run_cli(bin: &PathBuf, model: &str, iwa: &str, env: Option<(&str, PathBuf)>) -> String {
     let mut cmd = Command::new(bin);
     cmd.args(["tag", "-m", model, "-l", iwa]);
@@ -392,7 +397,7 @@ fn run_cli(bin: &PathBuf, model: &str, iwa: &str, env: Option<(&str, PathBuf)>) 
 
 /// Verify Rust CLI and C CLI produce identical marginals on the GECCO model.
 #[test]
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 fn gecco_cli_marginals_vs_c() {
     skip_without_c!();
 
@@ -406,7 +411,13 @@ fn gecco_cli_marginals_vs_c() {
         return;
     }
     let model = model_path.to_str().unwrap().to_string();
-    let lib_path = project_root().join("crfsuite/lib/crf/.libs");
+    let lib_path = PathBuf::from(
+        std::env::join_paths([
+            project_root().join("crfsuite/lib/crf/.libs"),
+            project_root().join("crfsuite/lib/cqdb/.libs"),
+        ])
+        .unwrap(),
+    );
 
     for window_name in ["window_start", "window_cluster", "window_mid"] {
         let Some(iwa_path) = gecco_iwa_path(&format!("gecco_iwa_{window_name}.txt")) else {
@@ -430,6 +441,7 @@ fn gecco_cli_marginals_vs_c() {
 /// This catches bugs in how the library is called (Instance construction,
 /// attribute mapping, etc.) vs the CLI's IWA parsing path.
 #[test]
+#[cfg(feature = "cli")]
 fn gecco_library_vs_cli_marginals() {
     let rs_bin = { rust_bin() };
     if !rs_bin.exists() {

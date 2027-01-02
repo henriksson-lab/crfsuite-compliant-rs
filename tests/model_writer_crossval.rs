@@ -3,17 +3,17 @@
 use crfsuite_compliant_rs::crf1d::feature::{self, Feature, FT_STATE, FT_TRANS};
 use crfsuite_compliant_rs::model::ModelReader;
 use crfsuite_compliant_rs::model_writer;
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 use std::path::PathBuf;
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 use std::process::Command;
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 fn project_root() -> PathBuf {
     PathBuf::from(env!("CARGO_MANIFEST_DIR"))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 fn rust_bin() -> PathBuf {
     if let Some(bin) = option_env!("CARGO_BIN_EXE_crfsuite-compliant-rs") {
         return PathBuf::from(bin);
@@ -24,14 +24,20 @@ fn rust_bin() -> PathBuf {
     ))
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 fn c_bin() -> PathBuf {
     project_root().join("crfsuite/frontend/.libs/crfsuite")
 }
 
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 fn c_lib_path() -> PathBuf {
-    project_root().join("crfsuite/lib/crf/.libs")
+    PathBuf::from(
+        std::env::join_paths([
+            project_root().join("crfsuite/lib/crf/.libs"),
+            project_root().join("crfsuite/lib/cqdb/.libs"),
+        ])
+        .unwrap(),
+    )
 }
 
 fn read_u32(buf: &[u8], offset: usize) -> u32 {
@@ -111,7 +117,8 @@ fn test_model_roundtrip() {
         &attrs,
         &label_refs,
         &attr_refs,
-    );
+    )
+    .unwrap();
 
     // Read it back
     let model = ModelReader::open(&model_bytes).expect("failed to read written model");
@@ -204,7 +211,8 @@ fn test_model_with_pruning() {
         &attrs,
         &label_refs,
         &attr_refs,
-    );
+    )
+    .unwrap();
 
     let model = ModelReader::open(&model_bytes).expect("failed to read model");
     assert_eq!(model.num_features(), 3); // only 3 active features
@@ -257,7 +265,8 @@ fn test_model_section_layout_offsets_and_padding() {
         &attrs,
         &label_refs,
         &attr_refs,
-    );
+    )
+    .unwrap();
 
     let total_size = read_u32(&bytes, 4) as usize;
     let off_features = read_u32(&bytes, 28) as usize;
@@ -359,7 +368,8 @@ fn test_unusual_weight_bits_roundtrip() {
         &attrs,
         &label_refs,
         &attr_refs,
-    );
+    )
+    .unwrap();
     let model = ModelReader::open(&model_bytes).expect("failed to read unusual-weight model");
 
     assert_eq!(model.num_features(), 3);
@@ -379,7 +389,7 @@ fn test_unusual_weight_bits_roundtrip() {
 }
 
 #[test]
-#[cfg(not(windows))]
+#[cfg(all(feature = "cli", not(windows)))]
 fn test_minimal_trained_model_bytes_match_c() {
     if !c_bin().exists() {
         eprintln!("SKIP: C crfsuite binary not found");

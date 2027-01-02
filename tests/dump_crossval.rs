@@ -15,7 +15,13 @@ fn c_bin() -> PathBuf {
     project_root().join("crfsuite/frontend/.libs/crfsuite")
 }
 fn c_lib_path() -> PathBuf {
-    project_root().join("crfsuite/lib/crf/.libs")
+    PathBuf::from(
+        std::env::join_paths([
+            project_root().join("crfsuite/lib/crf/.libs"),
+            project_root().join("crfsuite/lib/cqdb/.libs"),
+        ])
+        .unwrap(),
+    )
 }
 
 fn c_dump(model_path: &str) -> String {

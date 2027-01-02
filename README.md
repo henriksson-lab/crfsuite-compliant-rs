@@ -4,6 +4,7 @@ A pure Rust implementation of [CRFsuite](http://www.chokkan.org/software/crfsuit
 
 This is a Rust port of Naoaki Okazaki's CRFsuite 0.12 [chokkan/crfsuite](https://github.com/chokkan/crfsuite), commit [`a2a1547`](https://github.com/chokkan/crfsuite/commit/a2a1547727985e3aff6a35cffe073f57f0223e9d).
 
+* 2027-01-02: Added checked training and tagging APIs, preserved cached marginals during Viterbi decoding, and fixed UTF-8 input and model I/O. See [upstream issues](UPSTREAM_BUGS.md) and [port differences](DEVIATIONS.md).
 * 2026-08-01: CI added. randomness handled better
 * 2026-05-23: Updated dependency, speed improvements and general audit. speed now on par, benchmarks hopefully more fair
 * 2026-04-27: Translation now passes tests. Ready for use but be vigilant to bugs
@@ -43,17 +44,17 @@ Add to your `Cargo.toml`:
 
 ```toml
 [dependencies]
-crfsuite-compliant-rs = { version = "0.4", default-features = false }
+crfsuite-compliant-rs = { git = "https://github.com/henriksson-lab/crfsuite-compliant-rs", default-features = false }
 ```
 
-(Use `default-features = false` to avoid pulling in `clap` when you only need the library.)
+(Use `default-features = false` to omit CLI dependencies.)
 
 ### Cargo features
 
 The default feature set includes the CLI. For library-only use, disable default features:
 
 ```toml
-crfsuite-compliant-rs = { version = "0.4", default-features = false }
+crfsuite-compliant-rs = { git = "https://github.com/henriksson-lab/crfsuite-compliant-rs", default-features = false }
 ```
 
 The optional `sse-exp` feature makes `vecexp` use the experimental CRFsuite `USE_SSE` polynomial approximation instead of the default platform `exp` implementation:
@@ -66,8 +67,14 @@ cargo test --features sse-exp
 For library use:
 
 ```toml
-crfsuite-compliant-rs = { version = "0.4", default-features = false, features = ["sse-exp"] }
+crfsuite-compliant-rs = { git = "https://github.com/henriksson-lab/crfsuite-compliant-rs", default-features = false, features = ["sse-exp"] }
 ```
+
+### Migrating to 0.5
+
+The CLI now requires Rust 1.85 for its temporary-file dependency. Handle `Result` from encoder construction, training, model writing, `CqdbWriter::put` and tagger operations. `Dataset::get` now returns `Option`, and `veccopy` returns the number of elements copied. `Crf1dTagger::new` and inference methods return `TagError` on invalid models, sequences or queries. `num_items()` still returns a count. After a failed `set`, set a valid instance before querying the tagger again.
+
+Read encoder metadata through `num_labels()`, `num_attributes()`, `num_features()`, `features()`, `attr_refs()`, `label_refs()` and `context()`. Low-level context operations now report invalid dimensions and paths through `Result`. Context row lookups and indexed `EncodedBatch` accessors return `Option`.
 
 ### Training a model
 
@@ -107,7 +114,7 @@ let mut encoder = Crf1dEncoder::new(
     attrs.num(),     // num_attrs
     0.0,             // min_freq
     false, false,    // possible_states, possible_transitions
-);
+).unwrap();
 
 let mut log = train::stdout_logger();
 let weights = train::lbfgs::train_lbfgs(
@@ -116,8 +123,8 @@ let weights = train::lbfgs::train_lbfgs(
     100, 6,              // max_iterations, num_memories
     1e-5, 10, 1e-5,      // epsilon, period, delta
     "MoreThuente", 20,   // linesearch, max_linesearch
-    &mut log,
-);
+    &mut log, None,      // no holdout callback
+).unwrap();
 
 // Save model
 let label_strings: Vec<String> = (0..labels.num())
@@ -126,7 +133,7 @@ let label_strings: Vec<String> = (0..labels.num())
 let attr_strings: Vec<String> = (0..attrs.num())
     .map(|i| attrs.to_string(i as i32).unwrap().to_string())
     .collect();
-let model_bytes = encoder.save_model(&weights, &label_strings, &attr_strings);
+let model_bytes = encoder.save_model(&weights, &label_strings, &attr_strings).unwrap();
 std::fs::write("model.bin", &model_bytes).unwrap();
 ```
 
@@ -140,29 +147,21 @@ use crfsuite_compliant_rs::types::{Attribute, Item, Instance};
 // Load model
 let data = std::fs::read("model.bin").unwrap();
 let model = ModelReader::open(&data).unwrap();
-let mut tagger = Crf1dTagger::new(&model);
+let mut tagger = Crf1dTagger::new(&model).unwrap();
 
-// Build an instance to tag
+// Omit features absent from the model dictionary.
 let mut inst = Instance::new();
-inst.items.push(Item {
-    contents: vec![
-        Attribute { aid: model.to_aid("w=the").unwrap_or(-1), value: 1.0 },
-        Attribute { aid: model.to_aid("pos=DT").unwrap_or(-1), value: 1.0 },
-    ],
-});
-inst.labels.push(0); // placeholder
+for names in [["w=the", "pos=DT"], ["w=cat", "pos=NN"]] {
+    let contents = names.into_iter()
+        .filter_map(|name| model.to_aid(name))
+        .map(|aid| Attribute { aid, value: 1.0 })
+        .collect();
+    inst.items.push(Item { contents });
+}
 
-inst.items.push(Item {
-    contents: vec![
-        Attribute { aid: model.to_aid("w=cat").unwrap_or(-1), value: 1.0 },
-        Attribute { aid: model.to_aid("pos=NN").unwrap_or(-1), value: 1.0 },
-    ],
-});
-inst.labels.push(0);
-
-// Tag
-tagger.set(&inst);
-let (labels, score) = tagger.viterbi();
+tagger.set(&inst).unwrap();
+let (labels, score) = tagger.viterbi().unwrap();
+println!("Score {score}");
 for (t, label_id) in labels.iter().enumerate() {
     let label = model.to_label(*label_id).unwrap_or("?");
     println!("Item {}: {}", t, label);
@@ -170,6 +169,8 @@ for (t, label_id) in labels.iter().enumerate() {
 ```
 
 ## CLI usage
+
+Training requires at least one non-empty sequence. Specify `-` as an input file to read from standard input.
 
 ### Training
 
@@ -250,32 +251,24 @@ python3 scripts/bench_original_rss.py \
 
 The harness prepares real CoNLL-2000 chunking data in CRFSuite IWA format, measures both binaries with `/usr/bin/time -v`, records max RSS, dataset hashes, commands, and output hashes, and compares tag/dump output on a C-trained model. It requires parseable `/usr/bin/time -v` elapsed/RSS output instead of falling back to Python wall-clock timing, and alternates C/Rust execution order across repeated runs to reduce cache/order bias. It refuses `test_data/bench_10k.txt` unless `--allow-synthetic` is passed.
 
-Current local single-run CoNLL-2000 IWA measurements (`211727` training items, `47377` test items) produced:
+Measured 2027-01-02 on a shared Xeon Gold 6138 with the 0.5.0 release build, CRFsuite `a2a154772798` and CoNLL-2000 IWA data (211,727 training items and 47,377 test items). The table reports one run per task. The command above uses three for repeatability.
 
-Latest rustification roll-up rerun: 2026-07-14 at Rust repo commit
-`cd957ff282f3a993ac68ad81d1016eaeb72c92c4`, generated by
-`scripts/bench_original_rss.py` into `/tmp/pres_rustification_crf_bench` using
-the public NLTK CoNLL-2000 archive prepared by `scripts/prepare_conll2000_iwa.py`.
-The raw rows are tracked in `pres_rustification/benchmarks/crf.tsv`; the
-roll-up uses C/Rust wall-time speedup and Rust/C RSS ratio, reporting mean
-speedup 1.22x and mean RSS ratio 0.95 across 10 paired train/tag/dump tasks.
-Tag and dump parity checks were byte-identical after the harness's documented
-normalization of the `tag -t -q` elapsed-time line.
+For this run, the harness timed each C and Rust training pair concurrently on separate pinned logical CPUs. Training jobs shared the host with other work. Tagging and model dumps ran serially on one pinned CPU using the same C-trained L-BFGS model. These measurements are indicative. Small differences can reflect system load, and randomized trainers use different shuffle streams.
 
-Ratios are Rust divided by C; values above `1.00x` mean Rust is slower or uses more memory.
+Time and RSS ratios divide Rust by C. Lower values favor Rust.
 
 | Task | C wall s | Rust wall s | Time ratio | C RSS MiB | Rust RSS MiB | RSS ratio |
 |---|---:|---:|---:|---:|---:|---:|
-| Train L-BFGS | 90.630 | 86.640 | 0.96x | 202.2 | 234.3 | 1.16x |
-| Train AP | 31.520 | 22.710 | 0.72x | 153.4 | 149.6 | 0.98x |
-| Train PA | 32.130 | 25.110 | 0.78x | 153.4 | 152.4 | 0.99x |
-| Train AROW | 30.250 | 21.980 | 0.73x | 153.4 | 146.5 | 0.96x |
-| Train L2SGD | 219.060 | 213.680 | 0.98x | 153.8 | 185.1 | 1.20x |
-| Tag plain | 0.340 | 0.300 | 0.88x | 37.2 | 31.6 | 0.85x |
-| Tag `-p -i` | 0.400 | 0.380 | 0.95x | 37.5 | 31.6 | 0.84x |
-| Tag `-l` | 0.690 | 0.530 | 0.77x | 37.5 | 31.6 | 0.84x |
-| Tag `-t -q` | 0.340 | 0.310 | 0.91x | 37.2 | 31.6 | 0.85x |
-| Dump | 0.240 | 0.190 | 0.79x | 36.9 | 30.9 | 0.84x |
+| Train L-BFGS | 198.350 | 197.730 | 1.00x | 202.2 | 234.6 | 1.16x |
+| Train AP | 71.390 | 60.220 | 0.84x | 153.8 | 150.2 | 0.98x |
+| Train PA | 78.370 | 75.070 | 0.96x | 153.8 | 152.4 | 0.99x |
+| Train AROW | 69.620 | 66.450 | 0.95x | 153.8 | 146.5 | 0.95x |
+| Train L2SGD | 462.440 | 408.970 | 0.88x | 153.8 | 185.2 | 1.20x |
+| Tag plain | 0.840 | 0.850 | 1.01x | 37.2 | 31.6 | 0.85x |
+| Tag `-p -i` | 1.000 | 1.090 | 1.09x | 37.5 | 31.6 | 0.84x |
+| Tag `-l` | 1.730 | 1.390 | 0.80x | 37.5 | 31.6 | 0.84x |
+| Tag `-t -q` | 0.930 | 0.830 | 0.89x | 37.5 | 31.6 | 0.84x |
+| Dump | 0.570 | 0.440 | 0.77x | 36.9 | 31.2 | 0.85x |
 
 Output parity was byte-identical for tag plain, `-p -i`, `-l`, and dump. For `tag -t -q`, the only difference was the self-reported elapsed-time line, which the harness normalizes because timing is measured externally.
 
@@ -345,10 +338,7 @@ The conformance suite verifies:
 
 ### Known deviations from C
 
-- A final non-empty IWA line without a trailing newline is handled gracefully instead of preserving C's hang/wait behavior.
-- CLI chrome is intentionally quieter in Rust. The conformance tests normalize C-only banners and training progress preambles when the semantic result is stderr, exit status, or parameter output.
-- `learn -g` and online trainer shuffles use a Rust `ChaCha12Rng` seeded with `0` by default; pass `--seed=N` to choose a different seed. Shuffled training is reproducible across supported Rust targets for the same crate versions. This intentionally differs from the original C code's platform C `srand(0)`/`rand()` stream; models that depend on shuffled instance order are not expected to be byte-identical to C solely because of RNG order.
-- Top-level help, subcommand help, and selected command errors are matched by conformance tests, while broader C banner/progress chrome remains intentionally quieter.
+See [DEVIATIONS.md](DEVIATIONS.md) for randomness, CLI behavior, numerical precision and API differences. [UPSTREAM_BUGS.md](UPSTREAM_BUGS.md) lists fixes that affect parity.
 
 ## License
 

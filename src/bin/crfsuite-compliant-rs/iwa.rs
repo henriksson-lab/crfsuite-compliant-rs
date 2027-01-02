@@ -53,15 +53,15 @@ impl<R: BufRead> IwaReader<R> {
     }
 
     /// Read the next token.
-    pub fn read(&mut self) -> Token {
+    pub fn read(&mut self) -> std::io::Result<Token> {
         loop {
             match self.state {
                 State::Done => {
-                    return Token {
+                    return Ok(Token {
                         token_type: TokenType::Eof,
                         attr: String::new(),
                         value: String::new(),
-                    };
+                    });
                 }
                 State::Start | State::EndOfItem => {
                     self.line.clear();
@@ -69,18 +69,18 @@ impl<R: BufRead> IwaReader<R> {
                         Ok(0) => {
                             if self.state == State::EndOfItem {
                                 self.state = State::Done;
-                                return Token {
+                                return Ok(Token {
                                     token_type: TokenType::None,
                                     attr: String::new(),
                                     value: String::new(),
-                                };
+                                });
                             }
                             self.state = State::Done;
-                            return Token {
+                            return Ok(Token {
                                 token_type: TokenType::Eof,
                                 attr: String::new(),
                                 value: String::new(),
-                            };
+                            });
                         }
                         Ok(_) => {
                             let end = self
@@ -90,49 +90,42 @@ impl<R: BufRead> IwaReader<R> {
                             if end == 0 {
                                 if self.state == State::EndOfItem {
                                     self.state = State::Start;
-                                    return Token {
+                                    return Ok(Token {
                                         token_type: TokenType::None,
                                         attr: String::new(),
                                         value: String::new(),
-                                    };
+                                    });
                                 }
                                 continue;
                             }
                             self.parse_line(end);
                             self.field_idx = 0;
                             self.state = State::InItem;
-                            return Token {
+                            return Ok(Token {
                                 token_type: TokenType::Boi,
                                 attr: String::new(),
                                 value: String::new(),
-                            };
+                            });
                         }
-                        Err(_) => {
-                            self.state = State::Done;
-                            return Token {
-                                token_type: TokenType::Eof,
-                                attr: String::new(),
-                                value: String::new(),
-                            };
-                        }
+                        Err(error) => return Err(error),
                     }
                 }
                 State::InItem => {
                     if self.field_idx < self.fields.len() {
                         let f = &mut self.fields[self.field_idx];
                         self.field_idx += 1;
-                        return Token {
+                        return Ok(Token {
                             token_type: TokenType::Item,
                             attr: std::mem::take(&mut f.attr),
                             value: std::mem::take(&mut f.value),
-                        };
+                        });
                     } else {
                         self.state = State::EndOfItem;
-                        return Token {
+                        return Ok(Token {
                             token_type: TokenType::Eoi,
                             attr: String::new(),
                             value: String::new(),
-                        };
+                        });
                     }
                 }
             }
@@ -150,53 +143,52 @@ impl<R: BufRead> IwaReader<R> {
                 continue;
             }
 
-            let mut attr = String::new();
+            let mut attr = Vec::new();
             while i < bytes.len() && bytes[i] != b'\t' && bytes[i] != b':' {
                 if bytes[i] == b'\\' && i + 1 < bytes.len() {
                     let next = bytes[i + 1];
                     if next == b'\\' || next == b':' {
-                        attr.push(next as char);
+                        attr.push(next);
                         i += 2;
                         continue;
                     }
                 }
-                push_iwa_byte(&mut attr, bytes[i]);
+                attr.push(bytes[i]);
                 i += 1;
             }
 
-            let mut value = String::new();
+            let mut value = Vec::new();
             if i < bytes.len() && bytes[i] == b':' {
                 i += 1;
                 while i < bytes.len() && bytes[i] != b'\t' && bytes[i] != b':' {
                     if bytes[i] == b'\\' && i + 1 < bytes.len() {
                         let next = bytes[i + 1];
                         if next == b'\\' || next == b':' {
-                            value.push(next as char);
+                            value.push(next);
                             i += 2;
                             continue;
                         }
                     }
-                    push_iwa_byte(&mut value, bytes[i]);
+                    value.push(bytes[i]);
                     i += 1;
                 }
             }
 
             if !attr.is_empty() || !value.is_empty() {
-                self.fields.push(Field { attr, value });
+                self.fields.push(Field {
+                    attr: decode_field(attr),
+                    value: decode_field(value),
+                });
             }
         }
     }
 }
 
-/// Map IWA bytes into `String` without UTF-8 validation.
-///
-/// The training/tagging path stores labels and attributes as `String`, so the
-/// byte frontend maps each byte to the Unicode scalar with the same value. This
-/// preserves every input byte in U+0000..U+00FF for later code that knows this
-/// convention; naively writing the String as UTF-8 will not reproduce bytes
-/// >= 0x80.
-fn push_iwa_byte(out: &mut String, byte: u8) {
-    out.push(char::from(byte));
+/// Preserve UTF-8 labels and features. For legacy data that cannot be
+/// decoded as UTF-8, retain the previous byte-to-codepoint mapping.
+fn decode_field(bytes: Vec<u8>) -> String {
+    String::from_utf8(bytes)
+        .unwrap_or_else(|e| e.into_bytes().into_iter().map(char::from).collect())
 }
 
 /// Parse a floating point value with C `atof`-style prefix handling.
@@ -346,10 +338,10 @@ mod tests {
 
     fn item_fields_bytes(input: &[u8]) -> Vec<(String, String)> {
         let mut parser = IwaReader::new(Cursor::new(input));
-        assert_eq!(parser.read().token_type, TokenType::Boi);
+        assert_eq!(parser.read().unwrap().token_type, TokenType::Boi);
         let mut fields = Vec::new();
         loop {
-            let token = parser.read();
+            let token = parser.read().unwrap();
             match token.token_type {
                 TokenType::Item => fields.push((token.attr, token.value)),
                 TokenType::Eoi => break,
@@ -357,6 +349,26 @@ mod tests {
             }
         }
         fields
+    }
+
+    #[test]
+    fn unicode_labels_and_escaped_attributes() {
+        let mut reader = IwaReader::new(Cursor::new("東京\tcafé\\:☃:3\n"));
+        assert_eq!(reader.read().unwrap().token_type, TokenType::Boi);
+        assert_eq!(reader.read().unwrap().attr, "東京");
+        assert_eq!(reader.read().unwrap().attr, "café:☃");
+    }
+
+    #[test]
+    fn input_errors_are_not_end_of_file() {
+        struct Fail;
+        impl std::io::Read for Fail {
+            fn read(&mut self, _: &mut [u8]) -> std::io::Result<usize> {
+                Err(std::io::Error::other("read failed"))
+            }
+        }
+        let mut reader = IwaReader::new(std::io::BufReader::new(Fail));
+        assert!(reader.read().is_err());
     }
 
     #[test]
@@ -436,27 +448,27 @@ mod tests {
         let input = "LABEL1\tattr1:1.0\tattr2:2.0\nLABEL2\tattr3\n\n";
         let mut parser = IwaReader::new(Cursor::new(input));
 
-        assert_eq!(parser.read().token_type, TokenType::Boi);
-        let t = parser.read();
+        assert_eq!(parser.read().unwrap().token_type, TokenType::Boi);
+        let t = parser.read().unwrap();
         assert_eq!(t.token_type, TokenType::Item);
         assert_eq!(t.attr, "LABEL1");
-        let t = parser.read();
+        let t = parser.read().unwrap();
         assert_eq!(t.token_type, TokenType::Item);
         assert_eq!(t.attr, "attr1");
         assert_eq!(t.value, "1.0");
-        let t = parser.read();
+        let t = parser.read().unwrap();
         assert_eq!(t.token_type, TokenType::Item);
         assert_eq!(t.attr, "attr2");
         assert_eq!(t.value, "2.0");
-        assert_eq!(parser.read().token_type, TokenType::Eoi);
+        assert_eq!(parser.read().unwrap().token_type, TokenType::Eoi);
 
-        assert_eq!(parser.read().token_type, TokenType::Boi);
-        let t = parser.read();
+        assert_eq!(parser.read().unwrap().token_type, TokenType::Boi);
+        let t = parser.read().unwrap();
         assert_eq!(t.attr, "LABEL2");
-        let t = parser.read();
+        let t = parser.read().unwrap();
         assert_eq!(t.attr, "attr3");
-        assert_eq!(parser.read().token_type, TokenType::Eoi);
+        assert_eq!(parser.read().unwrap().token_type, TokenType::Eoi);
 
-        assert_eq!(parser.read().token_type, TokenType::None);
+        assert_eq!(parser.read().unwrap().token_type, TokenType::None);
     }
 }

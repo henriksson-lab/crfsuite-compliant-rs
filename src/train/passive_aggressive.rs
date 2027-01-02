@@ -24,7 +24,16 @@ pub fn train_passive_aggressive(
     log: &mut LogFn,
     mut holdout: Option<&mut HoldoutFn<'_>>,
     rng: &mut TrainerRng,
-) -> Vec<f64> {
+) -> Result<Vec<f64>, &'static str> {
+    use crate::train::nonnegative;
+    encoder.validate_training(instances)?;
+    if max_iterations <= 0
+        || !(0..=2).contains(&pa_type)
+        || (pa_type != 0 && c <= 0.)
+        || !nonnegative(&[epsilon, c])
+    {
+        return Err("invalid passive_aggressive training parameters");
+    }
     let k = encoder.num_features;
     let n = instances.len();
     let mut w = vec![0.0f64; k];
@@ -55,13 +64,13 @@ pub fn train_passive_aggressive(
         for &inst_idx in &order {
             let inst = &instances[inst_idx];
             if transitions_dirty {
-                encoder.set_transitions_from_weights(&w, 1.0);
+                encoder.set_transitions_from_weights_validated(&w, 1.0);
                 transitions_dirty = false;
             }
             encoder.set_training_instance_from_weights(inst, &w, 1.0);
 
             let t_max = inst.num_items();
-            let sv = encoder.viterbi(&mut pred[..t_max]);
+            let sv = encoder.viterbi_validated(&mut pred[..t_max]);
             let d = pred[..t_max]
                 .iter()
                 .zip(inst.labels.iter())
@@ -70,7 +79,7 @@ pub fn train_passive_aggressive(
 
             if d > 0 {
                 let d = d as f64;
-                let sc = encoder.score(&inst.labels);
+                let sc = encoder.score_validated(&inst.labels);
                 let cost = if error_sensitive {
                     (sv - sc) + d.sqrt()
                 } else {
@@ -166,5 +175,5 @@ pub fn train_passive_aggressive(
 
     (log)("Total seconds required for training: 0.000\n\n");
 
-    wa
+    crate::train::finish(wa)
 }

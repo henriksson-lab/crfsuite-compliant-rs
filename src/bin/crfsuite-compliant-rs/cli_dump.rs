@@ -13,5 +13,6 @@ pub fn run_dump(args: DumpArgs) -> Result<(), Box<dyn std::error::Error>> {
     let stdout = std::io::stdout();
     let mut stdout = std::io::BufWriter::new(stdout.lock());
     crfsuite_compliant_rs::dump::dump_model(&model, &mut stdout)?;
+    std::io::Write::flush(&mut stdout)?;
     Ok(())
 }

@@ -43,7 +43,7 @@ pub fn train_once(
         min_freq,
         possible_states,
         possible_transitions,
-    );
+    )?;
 
     if config.holdout >= 0 {
         (log)(&format!("Holdout group: {}\n\n", config.holdout + 1));
@@ -51,8 +51,30 @@ pub fn train_once(
 
     (log)(&format!("Feature generation\ntype: CRF1d\nfeature.minfreq: {:.6}\nfeature.possible_states: {}\nfeature.possible_transitions: {}\n",
         min_freq, possible_states as i32, possible_transitions as i32));
-    (log)(&format!("Number of features: {}\n\n", encoder.num_features));
+    (log)(&format!(
+        "Number of features: {}\n\n",
+        encoder.num_features()
+    ));
 
+    let mut holdout_result = Ok(());
+    let mut holdout_eval = |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
+        if holdout_result.is_err() {
+            return;
+        }
+        holdout_result = log_holdout_evaluation(
+            encoder,
+            weights,
+            config.instances,
+            &test_indices,
+            config.label_strings,
+            log,
+        );
+    };
+    let holdout = if config.holdout >= 0 {
+        Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
+    } else {
+        None
+    };
     let weights = match config.algorithm {
         ALGO_LBFGS => {
             let c1 = get_float_param(algorithm, config.params, "c1");
@@ -68,22 +90,6 @@ pub fn train_once(
             (log)(&format!("L-BFGS optimization\nc1: {:.6}\nc2: {:.6}\nnum_memories: {}\nmax_iterations: {}\nepsilon: {:.6}\nstop: {}\ndelta: {:.6}\nlinesearch: {}\nlinesearch.max_iterations: {}\n\n",
                 c1, c2, num_mem, max_iter, epsilon, period, delta, ls, max_ls));
 
-            let mut holdout_eval =
-                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
-                    log_holdout_evaluation(
-                        encoder,
-                        weights,
-                        config.instances,
-                        &test_indices,
-                        config.label_strings,
-                        log,
-                    );
-                };
-            let holdout = if config.holdout >= 0 {
-                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
-            } else {
-                None
-            };
             train::lbfgs::train_lbfgs(
                 &mut encoder,
                 train_instances.as_ref(),
@@ -113,22 +119,6 @@ pub fn train_once(
                 get_int_param(algorithm, config.params, "calibration.candidates");
             let calibration_max_trials =
                 get_int_param(algorithm, config.params, "calibration.max_trials");
-            let mut holdout_eval =
-                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
-                    log_holdout_evaluation(
-                        encoder,
-                        weights,
-                        config.instances,
-                        &test_indices,
-                        config.label_strings,
-                        log,
-                    );
-                };
-            let holdout = if config.holdout >= 0 {
-                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
-            } else {
-                None
-            };
             train::l2sgd::train_l2sgd(
                 &mut encoder,
                 train_instances.as_ref(),
@@ -151,22 +141,6 @@ pub fn train_once(
         ALGO_AVERAGED_PERCEPTRON => {
             let max_iter = get_int_param(algorithm, config.params, "max_iterations");
             let epsilon = get_float_param(algorithm, config.params, "epsilon");
-            let mut holdout_eval =
-                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
-                    log_holdout_evaluation(
-                        encoder,
-                        weights,
-                        config.instances,
-                        &test_indices,
-                        config.label_strings,
-                        log,
-                    );
-                };
-            let holdout = if config.holdout >= 0 {
-                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
-            } else {
-                None
-            };
             train::averaged_perceptron::train_averaged_perceptron(
                 &mut encoder,
                 train_instances.as_ref(),
@@ -184,22 +158,6 @@ pub fn train_once(
             let averaging = get_int_param(algorithm, config.params, "averaging") != 0;
             let max_iter = get_int_param(algorithm, config.params, "max_iterations");
             let epsilon = get_float_param(algorithm, config.params, "epsilon");
-            let mut holdout_eval =
-                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
-                    log_holdout_evaluation(
-                        encoder,
-                        weights,
-                        config.instances,
-                        &test_indices,
-                        config.label_strings,
-                        log,
-                    );
-                };
-            let holdout = if config.holdout >= 0 {
-                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
-            } else {
-                None
-            };
             train::passive_aggressive::train_passive_aggressive(
                 &mut encoder,
                 train_instances.as_ref(),
@@ -219,22 +177,6 @@ pub fn train_once(
             let gamma = get_float_param(algorithm, config.params, "gamma");
             let max_iter = get_int_param(algorithm, config.params, "max_iterations");
             let epsilon = get_float_param(algorithm, config.params, "epsilon");
-            let mut holdout_eval =
-                |encoder: &mut Crf1dEncoder, weights: &[f64], log: &mut train::LogFn| {
-                    log_holdout_evaluation(
-                        encoder,
-                        weights,
-                        config.instances,
-                        &test_indices,
-                        config.label_strings,
-                        log,
-                    );
-                };
-            let holdout = if config.holdout >= 0 {
-                Some(&mut holdout_eval as &mut train::HoldoutFn<'_>)
-            } else {
-                None
-            };
             train::arow::train_arow(
                 &mut encoder,
                 train_instances.as_ref(),
@@ -248,16 +190,17 @@ pub fn train_once(
             )
         }
         _ => return Err(format!("Unknown algorithm: {}", config.algorithm).into()),
-    };
-
+    }?;
+    holdout_result?;
     drop(train_instances);
     drop(test_indices);
 
     if !config.model_path.is_empty() {
-        let model_bytes = encoder.save_model(&weights, config.label_strings, config.attr_strings);
+        let model_bytes =
+            encoder.save_model(&weights, config.label_strings, config.attr_strings)?;
         drop(encoder);
         drop(weights);
-        std::fs::write(config.model_path, model_bytes)?;
+        crate::learn::save_model_file(config.model_path, &model_bytes)?;
     }
 
     Ok(())
@@ -312,7 +255,7 @@ fn log_holdout_evaluation(
     indices: &[usize],
     label_strings: &[String],
     log: &mut train::LogFn,
-) {
+) -> Result<(), &'static str> {
     let num_labels = label_strings.len();
     let mut correct = vec![0i32; num_labels];
     let mut model = vec![0i32; num_labels];
@@ -328,12 +271,12 @@ fn log_holdout_evaluation(
         .unwrap_or(0);
     let mut pred = vec![0i32; max_t];
 
-    encoder.set_weights(weights, 1.0);
+    encoder.set_weights(weights, 1.0)?;
     for &index in indices {
         let inst = &instances[index];
         let t_max = inst.num_items();
-        encoder.set_instance(inst);
-        encoder.viterbi(&mut pred[..t_max]);
+        encoder.set_instance(inst)?;
+        encoder.viterbi(&mut pred[..t_max])?;
 
         let mut sequence_correct = 0;
         for (&reference, &prediction) in inst.labels.iter().zip(&pred[..t_max]) {
@@ -420,4 +363,5 @@ fn log_holdout_evaluation(
         "Instance accuracy: {} / {} ({:.4})\n",
         inst_correct, inst_total, inst_accuracy
     ));
+    Ok(())
 }
